@@ -48,6 +48,8 @@ class _FakeAuto:
 def _build_screen(monkeypatch):
     monkeypatch.setattr(time, "sleep", lambda *args, **kwargs: None)
     cfg = MagicMock()
+    cfg.control_backend = "local"
+    cfg.ui_profile = "pc_1080"
     cfg.get_value.side_effect = lambda key, default=None: default
     stubs = {
         "module.automation": _stub("module.automation", auto=_FakeAuto()),
@@ -221,7 +223,7 @@ class TestWaitForScreenChangeHook:
         screen.wait_for_screen_change("main", max_recursion=0)
         # 切换超时要以目标界面为接管目标：卡住时当前界面往往认得出来，用「任意已知界面」会直接判定成功
         assert calls == [("wait_for_screen_change", "main")]
-        screen.change_to.assert_called_once_with("main", max_recursion=0)
+        screen.change_to.assert_called_once_with("main", max_recursion=0, autotry=True)
 
     def test_takeover_failure_raises_original_error(self, monkeypatch):
         screen, _ = _build_screen(monkeypatch)
@@ -236,7 +238,8 @@ class TestWaitForScreenChangeHook:
         calls = []
         monkeypatch.setattr(tk, "try_takeover", lambda *a, **kw: calls.append(1) or True)
         # 重试的 change_to 再次等待超时：直接报错，不再接管
-        screen.change_to = MagicMock(side_effect=lambda target, max_recursion=2: screen.wait_for_screen_change(target, max_recursion=0))
+        screen.change_to = MagicMock(side_effect=lambda target, max_recursion=2, *, autotry=True:
+                                     screen.wait_for_screen_change(target, max_recursion=0, autotry=autotry))
         with pytest.raises(RuntimeError, match="无法切换到指定游戏界面"):
             screen.wait_for_screen_change("main", max_recursion=0)
         assert calls == [1]
@@ -247,7 +250,21 @@ class TestWaitForScreenChangeHook:
         monkeypatch.setattr(tk, "try_takeover", lambda *a, **kw: pytest.fail("还有重试次数时不应接管"))
         screen.change_to = MagicMock()
         screen.wait_for_screen_change("main", max_recursion=2)
-        screen.change_to.assert_called_once_with("main", max_recursion=1)
+        screen.change_to.assert_called_once_with("main", max_recursion=1, autotry=True)
+
+    def test_retry_preserves_disabled_autotry(self, monkeypatch):
+        screen, _ = _build_screen(monkeypatch)
+        screen.change_to = MagicMock()
+        screen.wait_for_screen_change("main", max_recursion=1, autotry=False)
+        screen.change_to.assert_called_once_with("main", max_recursion=0, autotry=False)
+
+    def test_disabled_autotry_never_triggers_takeover_after_timeout(self, monkeypatch):
+        screen, _ = _build_screen(monkeypatch)
+        monkeypatch.setattr(tk, "try_takeover", lambda *a, **kw: pytest.fail("autotry=False 不应触发接管"))
+        screen.change_to = MagicMock()
+        with pytest.raises(RuntimeError, match="无法切换到指定游戏界面"):
+            screen.wait_for_screen_change("main", max_recursion=0, autotry=False)
+        screen.change_to.assert_not_called()
 
     def test_real_per_run_limit_applies_to_hooks(self, monkeypatch):
         """真实的 try_takeover：每次运行最多接管 max_per_run 次，超过后走原来的报错流程。"""
