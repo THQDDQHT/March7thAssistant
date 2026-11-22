@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import json
@@ -68,6 +69,10 @@ class Screen(metaclass=SingletonMeta):
         self.current_screen = None
         self.current_screen_threshold = 0
 
+    def reload_profile(self):
+        self.__dict__.pop("screen_map", None)
+        self._reset_screen_state()
+
     def _detect_overlay_monitor_text(self):
         """
         通过 OCR 检测是否存在常见帧率/硬件监控悬浮窗文字。
@@ -131,14 +136,20 @@ class Screen(metaclass=SingletonMeta):
             self.logger.debug(f"大模型接管不可用：{e}")
             return False
 
-    def _handle_autotry(self):
+    def dismiss_story_recap(self, *, take_screenshot=True):
+        """仅在识别到「稍后再看」时关闭前情提要。"""
+        point = auto.find_element("稍后再看", "text", take_screenshot=take_screenshot)
+        if not point or not auto.click_element_with_pos(point):
+            return False
+        self.logger.info("检测到开拓任务前情提要弹窗，已点击稍后再看")
+        return True
+
+    def recover_current_screen(self):
         """
         处理自动重试逻辑，包括按ESC键和处理特定的异常情况。
         """
         self._warn_overlay_monitor_text_if_needed()
-        if auto.click_element("稍后再看", "text", take_screenshot=False):
-            self.logger.info("检测到开拓任务前情提要弹窗，已点击稍后再看")
-        else:
+        if not self.dismiss_story_recap(take_screenshot=False):
             auto.press_key("esc")
             self.logger.warning("未识别出任何界面，请确保游戏画面干净，按ESC后重试")
         time.sleep(2)  # 等待屏幕变化
@@ -206,7 +217,7 @@ class Screen(metaclass=SingletonMeta):
             import psutil
             mem = psutil.virtual_memory()
             if mem.available > 2 * 1024**3:
-                executor = ThreadPoolExecutor(max_workers=len(screen_map))
+                executor = ThreadPoolExecutor(max_workers=min(len(screen_map), os.cpu_count() or 4, 8))
                 try:
                     futures = [executor.submit(find_screen, name, screen) for name, screen in screen_map.items()]
                     for future in as_completed(futures):
@@ -226,7 +237,7 @@ class Screen(metaclass=SingletonMeta):
             if autotry:
                 if i + 1 == cfg.get_value("llm_takeover_after_retries", 3) and self._try_llm_takeover("get_current_screen"):
                     return True
-                self._handle_autotry()
+                self.recover_current_screen()
             else:
                 self.logger.debug("未识别出任何界面，请确保游戏画面干净")
                 break
@@ -307,14 +318,16 @@ class Screen(metaclass=SingletonMeta):
         """
         return self.screen_map[id]["name"]
 
-    def check_screen(self, target_screen):
+    def check_screen(self, target_screen, *, take_screenshot=True):
         """
         检查当前界面是否是指定的目标界面。
 
         :param target_screen: 目标界面的标识符。
+        :param take_screenshot: 是否重新截图。
         :return: 如果当前界面是目标界面，则返回True；否则返回False。
         """
-        if self._find_image(self.screen_map[target_screen]['image_path'], "image", self.SCREEN_MATCH_THRESHOLD):
+        if self._find_image(self.screen_map[target_screen]['image_path'], "image", self.SCREEN_MATCH_THRESHOLD,
+                            take_screenshot=take_screenshot):
             # 如果找到了目标界面的图像，则更新当前界面状态为目标界面
             self.current_screen = target_screen
             return True
@@ -414,10 +427,12 @@ class Screen(metaclass=SingletonMeta):
             except Exception as e:
                 self.logger.debug(f"未知的操作: {e}")
 
-    def wait_for_screen_change(self, next_screen, max_recursion=2, timeout_operations=None, *, autotry=True):
+    def wait_for_screen_change(self, next_screen, max_recursion=2, timeout_operations=None, *,
+                               autotry=True, on_timeout=None):
         """
         等待界面切换，如果未成功则根据重试次数决定是否重试
         :param timeout_operations: 超时后执行的可选操作列表，执行后会再次检测界面
+        :param on_timeout: 超时操作和重试均未到达目标时调用，恢复到目标后返回 True
         """
         for _ in range(20):
             self.logger.debug(f"等待：{self.get_name(next_screen)}")
@@ -440,27 +455,34 @@ class Screen(metaclass=SingletonMeta):
             self.wait_screen_change_time = 1
             if max_recursion > 0:
                 self.logger.warning(f"切换到 {self.get_name(next_screen)} 超时，准备重试")
-                self.change_to(next_screen, max_recursion=max_recursion - 1, autotry=autotry)
+                self.change_to(next_screen, max_recursion=max_recursion - 1, autotry=autotry,
+                               on_timeout=on_timeout)
+            elif on_timeout is not None and on_timeout():
+                if self.current_screen != next_screen:
+                    self.current_screen = next_screen
+                    self.logger.info(f"切换到：{green(self.get_name(next_screen))}")
+                    time.sleep(self.wait_screen_change_time)
             elif autotry and not self._llm_retrying and self._try_llm_takeover("wait_for_screen_change", next_screen):
-                # 接管成功：画面已回到已知界面，再尝试切换一次（这次失败不再接管，直接报错）
+                # 专用恢复未成功时再接管；重试保留恢复回调，且不再触发新的接管。
                 self._llm_retrying = True
                 try:
-                    self.change_to(next_screen, max_recursion=0, autotry=autotry)
+                    self.change_to(next_screen, max_recursion=0, autotry=autotry, on_timeout=on_timeout)
                 finally:
                     self._llm_retrying = False
             else:
                 self.log_and_raise(f"无法切换到 {self.get_name(next_screen)}", "无法切换到指定游戏界面")
 
-    def _switch_screen(self, current_screen, next_screen, max_recursion, *, autotry):
+    def _switch_screen(self, current_screen, next_screen, max_recursion, *, autotry, on_timeout):
         """
         执行从当前界面到下一个界面的切换操作，并处理重试逻辑
         """
         operations = self.get_operations(current_screen, next_screen)
         timeout_operations = self.get_timeout_operations(current_screen, next_screen)
         self.perform_operations(operations)
-        self.wait_for_screen_change(next_screen, max_recursion, timeout_operations or None, autotry=autotry)
+        self.wait_for_screen_change(next_screen, max_recursion, timeout_operations or None,
+                                    autotry=autotry, on_timeout=on_timeout)
 
-    def _navigate_through_path(self, path, max_recursion, *, autotry):
+    def _navigate_through_path(self, path, max_recursion, *, autotry, on_timeout):
         """
         沿着找到的路径导航，执行切换操作
         """
@@ -468,14 +490,16 @@ class Screen(metaclass=SingletonMeta):
         if count:
             self.logger.info(f"当前界面：{green(self.get_name(self.current_screen))}")
             for i in range(count):
-                self._switch_screen(path[i], path[i + 1], max_recursion, autotry=autotry)
+                self._switch_screen(path[i], path[i + 1], max_recursion, autotry=autotry,
+                                    on_timeout=on_timeout if i == count - 1 else None)
 
-    def change_to(self, target_screen, max_recursion=2, *, autotry=True):
+    def change_to(self, target_screen, max_recursion=2, *, autotry=True, on_timeout=None):
         """
         切换到目标界面，如果失败则退出进程
         :param target_screen: 目标界面
         :param max_recursion: 重试次数
         :param autotry: 未识别界面时是否执行自动恢复动作
+        :param on_timeout: 仅在等待最终目标超时时尝试恢复
         """
 
         self.ensure_current_screen_is_clean(autotry=autotry)
@@ -484,5 +508,5 @@ class Screen(metaclass=SingletonMeta):
         if not path:
             self.log_and_raise(f"无法从 {self.get_name(self.current_screen)} 切换到 {self.get_name(target_screen)}", "无法切换到指定游戏界面")
 
-        self._navigate_through_path(path, max_recursion, autotry=autotry)
+        self._navigate_through_path(path, max_recursion, autotry=autotry, on_timeout=on_timeout)
         self.current_screen = target_screen

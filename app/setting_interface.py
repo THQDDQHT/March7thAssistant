@@ -8,13 +8,14 @@ from .common.style_sheet import StyleSheet
 from .common.icon import UiIcon, BrandIcon
 from .components.pivot import SettingPivot
 from .card.comboboxsettingcard1 import ComboBoxSettingCard1
-from .card.comboboxsettingcard2 import ComboBoxSettingCard2, ComboBoxSettingCardUpdateSource, ComboBoxSettingCardLog, ComboBoxSettingCardLanguage
+from .card.comboboxsettingcard2 import ComboBoxSettingCard2, ComboBoxSettingCardUpdateSource, ComboBoxSettingCardLog, ComboBoxSettingCardLanguage, ComboBoxSettingCardTheme
 from .card.switchsettingcard1 import SwitchSettingCard1, SwitchSettingCardWithAction, TimestampSwitchSettingCard, SwitchSettingCardTeam, SwitchSettingCardGardenofplenty, SwitchSettingCardEchoofwar, SwitchSettingCardHotkey, SwitchSettingCardCloudGameStatus
 from .card.autostart_setting_card import AutostartSettingCard
 from .card.uac_free_setting_card import UacFreeSettingCard
 from .card.game_path_setting_card import GamePathSettingCard
 from .card.adb_setting_cards import AdbBackendSettingCard, AdbDeviceCard, AdbEnvironmentCard, AdbStatusCard, AdbAdvancedCard
 from .card.rangesettingcard1 import RangeSettingCard1
+from .card.spinboxsettingcard1 import SpinBoxSettingCard1
 from .card.pushsettingcard1 import CustomPushSettingCard, DualPushSettingCard, TriplePushSettingCard, PushSettingCardAction, PushSettingCardInstance, PushSettingCardInstanceChallengeCount, PushSettingCardNotifyTemplate, PushSettingCardMirrorchyan, PushSettingCardStr, PushSettingCardEval, PushSettingCardDate, PushSettingCardKey, PushSettingCardTeam, PushSettingCardFriends, PushSettingCardTeamWithSwap, PushSettingCardPowerPlan, InstanceTeamSettingCard
 from .card.timepickersettingcard1 import TimePickerSettingCard1
 from .card.expandable_switch_setting_card import ExpandableSwitchSettingCard, ExpandableWeeklyRelicSettingCard, ExpandableTimestampSwitchSettingCard, ExpandableComboBoxSettingCardUpdateSource, ExpandableComboBoxSettingCard, ExpandableComboBoxSettingCardInstanceType, ExpandableSwitchSettingCardEchoofwar
@@ -22,7 +23,6 @@ from .card.messagebox_custom import MessageBoxEdit
 from .challenge_config_dialog import ChallengeConfigCard
 from .card.stationprioritysettingcard import StationPrioritySettingCard
 from module.config import cfg
-from module.config.platform import get_ui_profile
 from utils.runs import read_active_run
 from module.notification import init_notifiers
 from module.localization import tr, tn
@@ -31,12 +31,12 @@ from tasks.weekly.currency_wars_strategy import (
     DEFAULT_STRATEGY as CURRENCY_WARS_DEFAULT,
     HIGH_ANAXA,
     PROMOTION_CAP_DIFFICULTY,
-    STRATEGY_ID as CURRENCY_WARS_STRATEGY,
     STRATEGY_NAMES,
 )
 from tasks.weekly.divergent_universe import DivergentUniverse
 from tasks.base.tasks import start_task
 from .tools.check_update import checkUpdate
+from .tools.adb_service import display_connection
 from .tools.agent_prompt import build_agent_prompt
 from utils import clipboard
 import os
@@ -635,7 +635,7 @@ class SettingInterface(ScrollArea):
         )
         self.currencywarsStrategyCard = None
         configured_strategy = cfg.get_value("currencywars_strategy")
-        visible_strategies = (CURRENCY_WARS_DEFAULT, CURRENCY_WARS_STRATEGY, HIGH_ANAXA)
+        visible_strategies = (CURRENCY_WARS_DEFAULT, HIGH_ANAXA)
         self.currencywarsStrategySelectCard = ExpandableComboBoxSettingCard(
             "currencywars_strategy",
             UiIcon.LIST,
@@ -649,7 +649,7 @@ class SettingInterface(ScrollArea):
             combo.setPlaceholderText(tr("实验性"))
         elif configured_strategy not in visible_strategies:
             self.currencywarsStrategyCard = PushSettingCard(
-                tr("改用连击那刻夏（S2）"),
+                tr("改用连击那刻夏"),
                 UiIcon.LIST,
                 tr("请更新货币战争策略"),
             )
@@ -666,6 +666,13 @@ class SettingInterface(ScrollArea):
             tr("投资选项优先级"),
             "",
             texts={tr("策略优先"): "strategy", tr("图鉴优先"): "catalog"},
+        )
+        self.currencywarsTimeLimitCard = SpinBoxSettingCard1(
+            "currencywars_time_limit",
+            UiIcon.TIMER,
+            tr("总时限"),
+            tr("单次运行的分钟数，0 表示不限时"),
+            default=240,
         )
 
         self.UniverseGroup = SettingCardGroup(tr("差分宇宙"), self.scrollWidget)
@@ -1148,6 +1155,7 @@ class SettingInterface(ScrollArea):
             tr('任务完成后列车长唱歌提示帕！'),
             "play_audio"
         )
+        self.themeCard = ComboBoxSettingCardTheme(self.parent)
         self.closeWindowActionCard = ComboBoxSettingCard2(
             "close_window_action",
             FIF.CLOSE,
@@ -2555,6 +2563,11 @@ class SettingInterface(ScrollArea):
         self.localControlModeCard.currentIndexChanged.connect(refresh_mouse_protection_option)
         refresh_mouse_protection_option()
         if sys.platform == 'win32':
+            self.localControlModeMovedCard = PushSettingCard(
+                tr('立即前往'),
+                FIF.GAME,
+                tr('后台操作模式已移至「游戏连接」'),
+            )
             self.autostartCard = AutostartSettingCard(
                 FIF.GAME,
                 tr('在用户登录时启动'),
@@ -2643,6 +2656,13 @@ class SettingInterface(ScrollArea):
             tr("下载代理"),
             "update_download_proxy",
             empty_content=tr("留空则使用系统代理；支持 http:// 和 socks5://")
+        )
+        self.githubTokenCard = PushSettingCardStr(
+            tr('修改'),
+            UiIcon.KEY,
+            tr('GitHub Token'),
+            'github_token',
+            password=True,
         )
         self.mirrorchyanCdkCard = PushSettingCardMirrorchyan(
             tr('修改'),
@@ -2779,6 +2799,7 @@ class SettingInterface(ScrollArea):
         if self.currencywarsStrategyCard is not None:
             self.currencywarsStrategySelectCard.hide()
         self.CurrencywarsGroup.addSettingCard(self.currencywarsFastModeCard)
+        self.CurrencywarsGroup.addSettingCard(self.currencywarsTimeLimitCard)
 
         self.UniverseGroup.addSettingCard(self.weeklyDivergentEnableCard)
         self.UniverseGroup.addSettingCard(self.weeklyDivergentTypeCard)
@@ -2874,6 +2895,7 @@ class SettingInterface(ScrollArea):
         ])
         self.ProgramGroup.addSettingCard(self.exitAppAfterSuccess)
         self.ProgramGroup.addSettingCard(self.playAudioCard)
+        self.ProgramGroup.addSettingCard(self.themeCard)
         self.ProgramGroup.addSettingCard(self.closeWindowActionCard)
         self.ProgramGroup.addSettingCard(self.windowMemoryCard)
 
@@ -2892,6 +2914,7 @@ class SettingInterface(ScrollArea):
         self.MiscGroup.addSettingCard(self.autoBattleDetectEnableCard)
         self.MiscGroup.addSettingCard(self.ocrGpuAccelerationCard)
         if sys.platform == 'win32':
+            self.MiscGroup.addSettingCard(self.localControlModeMovedCard)
             self.MiscGroup.addSettingCard(self.autostartCard)
             self.MiscGroup.addSettingCard(self.uacFreeCard)
             self.MiscGroup.addSettingCard(self.debugModeEnableCard)
@@ -2907,7 +2930,8 @@ class SettingInterface(ScrollArea):
         self.updateSourceCard.addSettingCards([
             self.checkUpdateCard,
             self.updateFullEnableCard,
-            self.updateDownloadProxyCard
+            self.updateDownloadProxyCard,
+            self.githubTokenCard,
         ])
         self.AboutGroup.addSettingCard(self.mirrorchyanCdkCard)
         self.AboutGroup.addSettingCard(self.languageCard)
@@ -3023,6 +3047,10 @@ class SettingInterface(ScrollArea):
 
         connect_expand_state(self.afterFinishCard)
         connect_expand_state(self.localControlModeCard)
+        if sys.platform == 'win32':
+            self.localControlModeMovedCard.clicked.connect(
+                lambda: self.stackedWidget.setCurrentWidget(self.GameConnectionGroup)
+            )
 
         self.githubCard.clicked.connect(self.__openUrl("https://github.com/moesnow/March7thAssistant"))
         self.agentPromptCard.clicked.connect(self.__copyAgentPrompt)
@@ -3116,7 +3144,7 @@ class SettingInterface(ScrollArea):
             for card in cards:
                 card.setVisible(mode == backend and (mode != "local" or sys.platform == "win32"))
         self.adbStatusCard.refresh()
-        touch = get_ui_profile(cfg).name == "touch_720"
+        touch = display_connection(cfg).ui_profile == "touch_720"
         for key in ("CurrencywarsInterface", "UniverseInterface", "FightInterface", "ImmortalGameInterface", "AccountsInterface"):
             if key in self.pivot.items:
                 self.pivot.items[key].setVisible(not touch)
@@ -3582,10 +3610,10 @@ class SettingInterface(ScrollArea):
         self.ScriptPathCard.setContent(script_path)
 
     def __applyCurrencywarsStrategy(self):
-        cfg.set_value("currencywars_strategy", CURRENCY_WARS_STRATEGY)
+        cfg.set_value("currencywars_strategy", HIGH_ANAXA)
         combo = self.currencywarsStrategySelectCard.comboBox
         with QSignalBlocker(combo):
-            combo.setCurrentIndex(combo.findData(CURRENCY_WARS_STRATEGY))
+            combo.setCurrentIndex(combo.findData(HIGH_ANAXA))
         self.currencywarsStrategyCard.hide()
         self.currencywarsStrategySelectCard.show()
 
@@ -3597,7 +3625,7 @@ class SettingInterface(ScrollArea):
 
     def __applyCurrencywarsPromotionPreset(self):
         self.__applyCurrencywarsPreset(
-            "overclock", PROMOTION_CAP_DIFFICULTY, CURRENCY_WARS_STRATEGY, fast=False,
+            "overclock", PROMOTION_CAP_DIFFICULTY, HIGH_ANAXA, fast=False,
             message=self.currencywarsPresetCard.middleButton.text(),
         )
 

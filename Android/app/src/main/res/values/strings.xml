@@ -42,7 +42,10 @@
     <string name="permission_inactive">未运行</string>
     <string name="permission_denied">未授权</string>
     <string name="permission_ready">已就绪</string>
-    <string name="get_shizuku">下载 Shizuku</string>
+    <string name="permission_checking_root">正在检查 Root 权限</string>
+    <string name="install_shizuku_offline">离线安装</string>
+    <string name="shizuku_releases">官方发布页</string>
+    <string name="shizuku_install_failed">无法准备 Shizuku 安装包，请重试。</string>
     <string name="open_shizuku">打开 Shizuku</string>
     <string name="authorize">授权</string>
     <string name="check_root">检查 Root</string>
@@ -79,7 +82,7 @@
     <string name="step_waiting">等待执行</string>
     <string name="step_disabled">未启用</string>
     <string name="step_starts_on">%1$s开始</string>
-    <string name="result_retry">可以直接再开始一次。反复出现时，到日志页导出日志反馈。</string>
+    <string name="result_retry">需要反馈时，请在重新开始前到「日志」页点「导出」，并附上本轮日志文件。</string>
 
     <!-- 首页 -->
     <string name="pill_ready">就绪</string>
@@ -308,7 +311,7 @@
     <string name="guide_root_heading">通过 Root 授权</string>
     <string name="guide_root_about">设备已经 Root 时可以用，不需要 Shizuku。</string>
     <string name="guide_install_title">安装 Shizuku</string>
-    <string name="guide_install_detail">Shizuku 是开源的授权工具。到它的官方发布页下载最新版 APK 并安装，装好后回到这里。</string>
+    <string name="guide_install_detail">使用内置安装包。若系统要求授权，允许小助手安装未知应用，返回后再点安装。</string>
     <string name="guide_install_done">已安装</string>
     <string name="guide_start_title">启动 Shizuku 服务</string>
     <string name="guide_start_pending">安装后再启动服务</string>
@@ -330,7 +333,7 @@
     <string name="guide_root_denied">在 Root 管理应用（如 Magisk）里允许小助手使用 Root，再检查一次。</string>
     <string name="guide_root_missing">没有找到 su 命令，这台设备可能没有 Root。没有 Root 请改用 Shizuku。</string>
     <string name="guide_root_done">已获得 Root 权限</string>
-    <string name="guide_root_experimental">Root 方式还没有在真机上完整验证。遇到问题请改用 Shizuku。</string>
+    <string name="guide_root_fallback">遇到问题请改用 Shizuku。</string>
     <string name="guide_ready_title">权限已就绪</string>
     <string name="guide_ready_detail">可以回到首页开始任务了。</string>
     <string name="guide_back_home">回到首页</string>
@@ -374,6 +377,7 @@
     <string name="service_connected_detail">负责取游戏画面和模拟点按</string>
     <string name="service_cleaning_detail">正在关闭会话并释放虚拟屏</string>
     <string name="log_wake_lock_renewal_failed">未能续期任务唤醒锁：%1$s</string>
+    <string name="log_task_cleanup_unconfirmed">任务清理未确认：%1$s</string>
     <string name="log_task_progress_write_failed">任务进度未能保存到本机</string>
     <string name="status_display">虚拟屏</string>
     <string name="status_display_on">已创建</string>
@@ -420,7 +424,8 @@
     <string name="logs_empty_detail">开始一次任务后，这里会实时显示每一步。</string>
     <string name="logs_no_match">没有符合条件的日志</string>
     <string name="logs_no_match_detail">换一个级别，或清除搜索词。</string>
-    <string name="logs_footer">这里显示本轮最近 200 条，导出的文件包含本轮全部日志</string>
+    <string name="logs_footer">这里显示本轮最近 200 条运行日志，导出文件还包含诊断详情</string>
+    <string name="logs_traceback_summary">任务执行出错，可导出日志查看详情。</string>
     <string name="logs_see_fix">处理办法</string>
     <string name="logs_to_bottom">回到最新</string>
     <string name="help_intro">点开对应的问题，按步骤处理后重新开始。仍然不行的话，导出日志到项目主页反馈。</string>
@@ -428,12 +433,20 @@
     <string name="error_code">错误码：%1$s</string>
     <string name="error_busy_title">上一轮还没有完全退出</string>
     <string name="error_busy_advice">1. 等十几秒再点开始。\n2. 还是不行，就在 Shizuku 里停止服务后重新启动，或者重启手机。</string>
+    <string name="error_cleanup_pending_title">本轮清理尚未确认</string>
     <string name="error_service_title">设备端服务没有启动成功</string>
-    <string name="error_service_advice">1. 打开 Shizuku，确认它显示「正在运行」；手机重启过就需要重新启动它。\n2. 回到权限引导，确认状态是「已就绪」。\n3. 再点开始。</string>
+    <string name="error_shizuku_api_title">当前 Shizuku 服务不支持设备进程接口</string>
+    <string name="error_shizuku_api_advice">请到「日志」页点「导出」，反馈时附上本轮日志文件，里面有 Shizuku 版本和 UID。\n请使用提供 API 13 的 Shizuku 服务，或在已 Root 的设备上选择 Root 授权。</string>
+    <string name="error_service_advice">重试前，请到「日志」页点「导出」，反馈时附上本轮日志文件。\n使用 Shizuku 时，确认它正在运行。手机重启后需要重新启动 Shizuku，再回到「权限引导」确认已就绪。</string>
     <string name="error_root_title">没有拿到 Root 权限</string>
     <string name="error_root_advice">1. 在 Root 管理应用（如 Magisk）里允许三月七小助手使用超级用户权限。\n2. 到权限引导点「检查 Root」。\n3. 没有 Root 的设备请改用 Shizuku。</string>
     <string name="error_game_title">没有找到游戏</string>
     <string name="error_game_advice">请先安装国服《崩坏：星穹铁道》，手动打开一次，完成登录和资源下载后再开始。</string>
+    <string name="error_game_exited_title">游戏已退出</string>
+    <string name="error_game_exited_advice">需要反馈时，请先到「日志」页点「导出」，保存本轮日志。然后可以从小助手重新启动游戏。</string>
+    <string name="error_game_start_timeout_title">等待游戏就绪超时</string>
+    <string name="error_game_start_timeout_advice">打开游戏确认是否需要登录或更新。需要反馈时，请在重试前到「日志」页点「导出」，保存本轮日志。</string>
+    <string name="error_honor_smart_resolution_advice">如果后台游戏画面异常或一直卡在启动界面，可在手机系统设置中搜索并关闭「智能分辨率」，再试一次。</string>
     <string name="error_login_title">需要你先登录游戏</string>
     <string name="error_login_advice">1. 在手机上打开游戏，完成登录，进到能操作角色的界面。\n2. 回到小助手重新开始。</string>
     <string name="error_locked_title">手机处于锁屏状态</string>
@@ -447,11 +460,11 @@
     <string name="error_foreground_title">系统没有允许启动后台任务</string>
     <string name="error_foreground_advice">1. 让小助手停留在前台，再点一次开始。\n2. 仍然不行，在应用系统设置里允许通知，并把省电策略设为「无限制」。</string>
     <string name="error_task_title">任务没有做完</string>
-    <string name="error_task_advice">游戏里有一步没有按预期进行。\n1. 在运行日志里看最后几条红色记录，了解停在了哪一步。\n2. 重新开始一次，多数情况可以恢复。\n3. 反复出现时，导出日志反馈。</string>
+    <string name="error_task_advice">请在「日志」页查看最后几条红色记录，了解任务停在了哪一步。需要反馈时，请先点「导出」，保存本轮日志后再重试。</string>
     <string name="error_runtime_title">运行时出错</string>
-    <string name="error_runtime_advice">1. 重新开始一次。\n2. 仍然出错，在日志页点「导出」，把文件发到项目主页反馈。</string>
+    <string name="error_runtime_advice">重试前，请到「日志」页点「导出」，保存本轮日志。到项目主页反馈时，请附上这个文件。</string>
     <string name="error_unknown_title">任务失败</string>
-    <string name="error_unknown_advice">1. 在运行日志里看最后几条记录。\n2. 重新开始一次。\n3. 仍然失败，导出日志并附上下面的错误码反馈。</string>
+    <string name="error_unknown_advice">请在「日志」页查看最后几条记录，点「导出」保存本轮日志后再重试。反馈时请附上日志文件和下面的错误码。</string>
 
     <!-- 设置 -->
     <string name="settings_title">设置</string>

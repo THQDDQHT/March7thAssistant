@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from PIL import Image
 from ruamel.yaml import YAML
 
 import module.game
@@ -18,6 +19,8 @@ import module.game.adb_transport
 import module.localization
 import module.ocr
 from module.config import cfg
+from module.game.adb import AdbGameController
+from module.game.adb_ready import wait_for_game as wait_for_game_frames
 from module.logger import log
 from tasks.touch import power, rewards
 
@@ -221,7 +224,8 @@ def test_keep_awake_is_requested_before_launch_only_if_supported(entry, device, 
 
     client.request.side_effect = respond
 
-    def check_before_launch():
+    def check_before_launch(*, recover_startup):
+        assert recover_startup
         calls = [call for call in request.call_args_list if call.args == ("keep_awake",)]
         assert [call.kwargs for call in calls] == ([] if support == "missing" else [{"on": True}])
 
@@ -230,13 +234,274 @@ def test_keep_awake_is_requested_before_launch_only_if_supported(entry, device, 
     bridge = Bridge()
 
     assert start(entry, "DAILY", bridge) == "success"
-    controller.start_game_process.assert_called_once_with()
+    controller.start_game_process.assert_called_once_with(recover_startup=True)
     warnings = [call[2] for call in bridge.calls if call[:2] == ("log", "WARNING")]
     assert warnings == {
         "supported": [],
         "missing": ["设备端服务不支持保持系统唤醒"],
         "failed": ["未能保持系统唤醒：无法保持唤醒"],
     }[support]
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_mute_warning_allows_start_and_cleans_up_when_the_socket_survives(entry, device, monkeypatch, disconnect):
+    client = module.game.adb_transport.ServiceClient.return_value
+    controller = module.game.get_game_controller.return_value
+    bridge = Bridge()
+    client.closed = False
+    client.close.side_effect = lambda: setattr(client, "closed", True)
+    controller.close.side_effect = lambda: controller.attach_virtual_session.call_args.args[1].close()
+
+    def respond(command, **params):
+        if command == "mute" and params["on"]:
+            raise module.game.adb_transport.AdbError("unsupported", "device rejected mute")
+        return {"original_mode": "allow"}, None
+
+    client.request.side_effect = respond
+
+    def launch(*, recover_startup):
+        assert recover_startup
+        if disconnect:
+            client.closed = True
+            raise module.game.adb_transport.disconnected("watchdog/receive, EOFError")
+
+    controller.start_game_process.side_effect = launch
+    run_task = Mock(return_value=True)
+    monkeypatch.setattr(rewards, "run_daily_training", run_task)
+
+    assert start(entry, "DAILY", bridge) == ("disconnected" if disconnect else "success")
+    assert ("log", "WARNING", "未能设置游戏静音：device rejected mute") in bridge.calls
+    assert run_task.call_count == (0 if disconnect else 1)
+    recovery_states = [args[1] for args in bridge.calls if args[0] == "audioRecoveryPending"]
+    assert recovery_states == ([True] if disconnect else [True, False])
+    if disconnect:
+        assert any(call[:2] == ("log", "ERROR") and "watchdog/receive, EOFError" in call[2]
+                   for call in bridge.calls)
+    else:
+        assert [call.args[0] for call in client.request.call_args_list][-2:] == ["mute", "shutdown"]
+
+
+@pytest.mark.parametrize(("scenario", "outcome", "retry_requests"), [
+    ("recovers", "success", 1),
+    ("task_reappears", "success", 1),
+    ("dies_again", "game_exited", 1),
+    ("stale_observation", "game_start_timeout", 0),
+    ("stopped", "stopped", 0),
+    ("cold", "success", 0),
+])
+def test_app_startup_recovers_only_after_confirmed_task_loss(entry, device, monkeypatch, scenario, outcome, retry_requests):
+    from module.game import adb as adb_backend
+    from module.game import adb_ready
+
+    now = 200.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setattr(adb_backend, "time", clock)
+    monkeypatch.setattr(adb_ready, "time", clock)
+    monkeypatch.setattr(entry, "time", SimpleNamespace(monotonic=clock.monotonic, time=lambda: now))
+    monkeypatch.setattr(adb_ready, "wait_for_game", wait_for_game_frames)
+    monkeypatch.setattr(adb_ready, "_load_template", lambda name: name)
+    monkeypatch.setattr(adb_ready, "_match", lambda image, name, template: (1, 1) if name == "main" else None)
+    controller = AdbGameController(SimpleNamespace(ui_profile="touch_720", adb_tap_ms=None), logger=log)
+    monkeypatch.setattr(controller, "_capture_virtual", lambda pixels, fresh: (9, object()))
+    monkeypatch.setattr(module.game, "get_game_controller", lambda backend: controller)
+
+    bridge = Bridge()
+    client = module.game.adb_transport.ServiceClient.return_value
+    client.closed = False
+    client.close.side_effect = lambda: setattr(client, "closed", True)
+    events = []
+    missing_since = None
+
+    def event(name, **fields):
+        events.append(dict(event=name, event_seq=len(events) + 1, **fields))
+
+    def respond(command, **params):
+        nonlocal missing_since
+        if command == "create_display":
+            return {"display_id": 65}, None
+        if command == "watchdog":
+            event("watchdog_started", task=None if scenario == "cold" else {"display_id": 0})
+        if command == "launch":
+            sleep(2)
+            if scenario == "cold":
+                event("task_display_changed", to=65)
+            else:
+                if scenario == "dies_again":
+                    event("game_exited", pid=17)
+                event("task_display_changed", to=None)
+        if command == "status":
+            if missing_since is None:
+                missing_since = now
+            if scenario == "stopped" and now - missing_since >= 1:
+                bridge.cancelled = True
+            checked = 200000 if scenario == "stale_observation" else round(now * 1000)
+            return {"watchdog": {"task": None, "task_checked_ms": checked,
+                                 "interactive": True, "keyguard_locked": False}}, None
+        if command == "launch_if_missing":
+            assert now - missing_since >= 1
+            assert params["display_id"] == 65 and not params["wait"]
+            event("task_display_changed", to=65)
+            if scenario == "dies_again":
+                missing_since = None
+                event("task_display_changed", to=None)
+            return {"launched": scenario != "task_reappears", "seq": 8}, None
+        if command == "events":
+            return {"events": events[params["after"]:], "event_seq": len(events)}, None
+        return {"original_mode": "allowed"}, None
+
+    client.request.side_effect = respond
+    task = Mock(return_value=True)
+    monkeypatch.setattr(rewards, "run_daily_training", task)
+    assert start(entry, "DAILY", bridge) == outcome
+    commands = [call.args[0] for call in client.request.call_args_list]
+    assert commands.count("launch") == 1
+    assert commands.count("launch_if_missing") == retry_requests
+    assert commands[-1] == "shutdown" and commands.count("shutdown") == 1
+    assert task.call_count == (outcome == "success")
+    assert ("cleaning",) in bridge.calls
+    if scenario == "stale_observation":
+        assert 380 <= now < 381
+    elif scenario == "dies_again":
+        assert now < 210
+
+
+@pytest.fixture(scope="module")
+def monthly_startup_frames():
+    root = ROOT / "assets" / "touch_720" / "images" / "screen"
+    positions = {
+        "monthly_card": (575, 48),
+        "monthly_card_claim": (691, 338),
+        "monthly_card_reward": (606, 316),
+        "monthly_card_prompt": (561, 673),
+        "main": (14, 48),
+    }
+    with_title = ("monthly_card", "monthly_card_prompt")
+    scenes = {
+        "unrelated": ("monthly_card_reward",),
+        "claim": (*with_title, "monthly_card_claim"),
+        "animation": with_title,
+        "reward": (*with_title, "monthly_card_reward"),
+        "main": ("main",),
+    }
+    frames = {}
+    for scene, templates in scenes.items():
+        frame = Image.new("RGB", (1280, 720))
+        for name in templates:
+            with Image.open(root / f"{name}.png") as template:
+                frame.paste(template, positions[name])
+        frames[scene] = frame.tobytes()
+    return frames
+
+
+@pytest.mark.parametrize(("scenario", "outcome", "expected"), [
+    ("animated", "success", ["claim", "reward"]),
+    ("late_receipt", "success", ["claim", "reward"]),
+    ("retry", "success", ["claim", "claim", "reward"]),
+    ("already_claimed", "success", ["reward"]),
+    ("blocked", "game_start_timeout", ["claim", "claim"]),
+    ("deadline", "game_start_timeout", []),
+    ("stopped", "stopped", []),
+])
+def test_app_handles_monthly_card_before_running(
+    entry, device, monkeypatch, monthly_startup_frames, scenario, outcome, expected,
+):
+    from module.game import adb, adb_ready
+
+    now = 200.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep, time=lambda: now)
+    for clock_owner in (adb, adb_ready, entry):
+        monkeypatch.setattr(clock_owner, "time", clock)
+    monkeypatch.setattr(adb_ready, "wait_for_game", wait_for_game_frames)
+    device["start_game_timeout"] = 12 / 60
+    controller = AdbGameController(SimpleNamespace(ui_profile="touch_720", adb_tap_ms=None), logger=log)
+    monkeypatch.setattr(module.game, "get_game_controller", lambda backend: controller)
+    bridge = Bridge()
+    client = module.game.adb_transport.ServiceClient.return_value
+    client.closed = False
+    client.close.side_effect = lambda: setattr(client, "closed", True)
+
+    if scenario in {"deadline", "stopped"}:
+        inputs = controller.get_input_handler()
+        click = inputs.mouse_click
+        display_available = controller._display_available
+
+        def check_display():
+            if scenario == "deadline":
+                sleep(12)
+            else:
+                bridge.cancelled = True
+            return display_available()
+
+        def click_after_check(x, y):
+            with monkeypatch.context() as patch:
+                patch.setattr(controller, "_display_available", check_display)
+                return click(x, y)
+
+        monkeypatch.setattr(inputs, "mouse_click", click_after_check)
+
+    taps = []
+    events = []
+    seq = 0
+    claimed_at = None
+    receipt_delay = 6.0 if scenario == "late_receipt" else 3.5
+    scene = None
+    closed = False
+
+    def respond(command, **params):
+        nonlocal seq, scene, claimed_at, closed
+        if command == "create_display":
+            return {"display_id": 65}, None
+        if command == "launch":
+            events.append({"event": "task_display_changed", "to": 65, "event_seq": 1})
+        if command == "events":
+            return {"events": events[params["after"]:], "event_seq": len(events)}, None
+        if command == "frame":
+            seq += 1
+            if seq == 1:
+                scene = "unrelated"
+            elif closed:
+                scene = "main"
+            elif scenario == "already_claimed" or (claimed_at is not None and now - claimed_at >= receipt_delay):
+                scene = "reward"
+            elif claimed_at is None or now - claimed_at < 1.5:
+                scene = "claim"
+            else:
+                scene = "animation"
+                if seq % 2 == 0:
+                    raise module.game.adb_transport.AdbError("timeout", "测试漏帧")
+            return {
+                "seq": seq, "display_id": 65, "crop": params["crop"], "encoding": "rgb",
+                "timestamp_comparable": True, "image_ns": round(now * 1e9) + 1,
+            }, monthly_startup_frames[scene]
+        if command == "tap":
+            assert (params["x"], params["y"]) == (641, 687)
+            taps.append(scene)
+            if scene == "claim":
+                if scenario == "blocked" or (scenario == "retry" and len(taps) == 1):
+                    return {"delivered": False}, None
+                claimed_at = now
+            elif scene == "reward":
+                closed = True
+            return {"delivered": True, "input_ns": round(now * 1e9)}, None
+        return {"original_mode": "allowed"}, None
+
+    client.request.side_effect = respond
+    task = Mock(return_value=True)
+    monkeypatch.setattr(rewards, "run_daily_training", task)
+    assert start(entry, "DAILY", bridge) == outcome
+    assert taps == expected
+    assert task.call_count == (outcome == "success")
+    assert any(call[0] == "gameReady" for call in bridge.calls) == (outcome == "success")
 
 
 @pytest.mark.parametrize("instance_override", [False, True])
@@ -322,6 +587,38 @@ def test_single_tasks_report_one_step_around_the_windows_entry(entry, device, mo
     detail = "每日实训活跃度 500/500" if result else "触屏清体力：未能确认当前开拓力"
     assert bridge.steps == [(name, "started", None), (name, "succeeded" if result else "failed", detail)]
     assert bridge.summary == (detail if result else None)
+
+
+def test_android_entry_exports_debug_and_traceback_and_restores_log_levels(entry, device, monkeypatch):
+    from PIL import Image
+    from module.game import adb_ready
+    from module.ocr.ocr import OCR
+    from tasks.base.task_steps import GameRecoveryError
+
+    original_level = log.logger.level
+    original_handlers = tuple(log.logger.handlers)
+    handler_levels = [handler.level for handler in original_handlers]
+
+    monkeypatch.setattr(adb_ready.ImageUtils, "scale_and_match_template", lambda *_: (0.45, (0, 0)))
+
+    def fail(*, on_summary):
+        adb_ready._match(Image.new("RGB", (1280, 720)), "menu", None)
+        OCR.log_results(SimpleNamespace(logger=log), [{"txt": "委托"}])
+        raise GameRecoveryError("委托失败后无法回到可操作界面")
+
+    monkeypatch.setattr(rewards, "run_daily_training", fail)
+    bridge = Bridge()
+
+    assert start(entry, "DAILY", bridge) == "runtime_error"
+    diagnostics = [call[2] for call in bridge.calls if call[:2] == ("log", "DEBUG")]
+    assert len(diagnostics) == 1
+    assert "ADB 启动模板 menu" in diagnostics[0] and "相似度=0.450 阈值=0.90" in diagnostics[0]
+    assert "OCR识别结果: ['委托']" in diagnostics[0]
+    assert any(call[:2] == ("log", "ERROR") and "Traceback (most recent call last):" in call[2]
+               for call in bridge.calls)
+    assert log.logger.level == original_level
+    assert tuple(log.logger.handlers) == original_handlers
+    assert [handler.level for handler in log.logger.handlers] == handler_levels
 
 
 def test_settings_that_do_not_match_report_no_progress(entry, device):

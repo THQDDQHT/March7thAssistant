@@ -2,10 +2,12 @@ from utils.game_options import game_option_enabled
 from module.screen import screen
 from module.automation import auto
 from module.config import cfg
+from module.config.platform import get_control_backend
 from module.logger import log
 from module.automation.screenshot import Screenshot
 from module.notification.notification import NotificationLevel
 from tasks.base.base import Base
+from tasks.base.task_steps import optional_reward
 from utils.date import Date
 from typing import Literal, Tuple, Optional
 import numpy as np
@@ -90,9 +92,11 @@ class DivergentUniverse:
             self.screenshot = None
         has_reward = self.get_reward()
         if Date.is_next_mon_x_am(cfg.weekly_divergent_timestamp, cfg.refresh_hour):
-            self.check_divergent_universe_score()
+            with optional_reward("差分宇宙周期积分检查"):
+                self.check_divergent_universe_score()
         if has_reward and cfg.weekly_divergent_bonus_enable:
-            self.process_ornament()
+            with optional_reward("差分宇宙周期奖励饰品提取"):
+                self.process_ornament()
         log.hr("完成", 2)
         return success
 
@@ -100,7 +104,7 @@ class DivergentUniverse:
         """
         检查差分宇宙积分，达到 18000 时记录时间戳
         """
-        screen.wait_for_screen_change("divergent_main")
+        screen.change_to("divergent_main", max_recursion=1)
 
         # 4.2版本周期积分将合并。本期积分奖励已由邮件发放。
         if auto.find_element("奖励已由邮件发放", "text", crop=(33 / 1920, 911 / 1080, 397 / 1920, 103 / 1080), include=True):
@@ -135,47 +139,24 @@ class DivergentUniverse:
 
     def get_reward(self):
         log.info("开始领取奖励")
-        if auto.click_element("./assets/images/share/base/RedExclamationMark.png", "image", 0.9, crop=(0 / 1920, 877.0 / 1080, 422.0 / 1920, 202.0 / 1080)):
-            if auto.click_element("./assets/images/zh_CN/universe/one_key_receive.png", "image", 0.9, max_retries=10):
-                if wait_for_weekly_reward():
-                    time.sleep(2)
+        claimed = False
+        with optional_reward("差分宇宙周期奖励"):
+            if not auto.click_element("./assets/images/share/base/RedExclamationMark.png", "image", 0.9, crop=(0 / 1920, 877.0 / 1080, 422.0 / 1920, 202.0 / 1080)):
+                return False
+            if not auto.click_element("./assets/images/zh_CN/universe/one_key_receive.png", "image", 0.9, max_retries=10):
+                return False
+            claimed = wait_for_weekly_reward()
+            if claimed:
+                time.sleep(2)
+                with optional_reward("差分宇宙周期奖励通知"):
                     Base.send_notification_with_screenshot(cfg.notify_template['SimulatedUniverseRewardClaimed'], NotificationLevel.ALL)
-                    auto.click_element("./assets/images/zh_CN/base/click_close.png", "image", 0.8, max_retries=10)
-                    time.sleep(1)
-                    auto.press_key("esc")
-                    return True
-        return False
+                auto.click_element("./assets/images/zh_CN/base/click_close.png", "image", 0.8, max_retries=10)
+                time.sleep(1)
+                auto.press_key("esc")
+        return claimed
 
     def process_ornament(self):
-        screen.change_to("guide3")
-
-        immersifier_crop = (1623.0 / 1920, 40.0 / 1080, 162.0 / 1920, 52.0 / 1080)
-        text = auto.get_single_line_text(crop=immersifier_crop, blacklist=['+', '米'], max_retries=3)
-        if "/12" not in text:
-            log.error("沉浸器数量识别失败")
-            return
-
-        immersifier_count = int(text.split("/")[0])
-        log.info(f"沉浸器: {immersifier_count}/12")
-        if immersifier_count > 0:
-            instance_name = cfg.instance_names["饰品提取"]
-
-            # 使用培养目标的副本配置（如果启用）
-            try:
-                if cfg.build_target_enable:
-                    from tasks.daily.buildtarget import BuildTarget
-                    target_instances = BuildTarget.get_target_instances()
-
-                    for target_type, target_name in target_instances:
-                        # 精确匹配副本类型
-                        if target_type == "饰品提取":
-                            log.info(f"使用培养目标副本: {target_name}")
-                            instance_name = target_name
-                            break
-            except Exception as e:
-                log.error(f"获取培养目标副本失败: {e}")
-
-            Power.process("饰品提取", instance_name, immersifier_only=True)
+        Power.process_immersifier_only()
 
     def start_war(self, type: Literal["normal", "cycle"] = "normal") -> bool:
         log.info("开始「差分宇宙」")
@@ -473,7 +454,7 @@ class DivergentUniverse:
         return width * height
 
     def process_event_stage(self):
-        stable_mode = cfg.cloud_game_enable or cfg.weekly_divergent_stable_mode
+        stable_mode = get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode
         window = Screenshot.get_window(cfg.game_title_name)
         win_x, _, width, _ = Screenshot.get_window_region(window)
         screen_center_x = win_x + width // 2
@@ -722,7 +703,7 @@ class DivergentUniverse:
             enemy_crop = (675 / 1920, 41 / 1080, 274 / 1920, 37 / 1080)
             auto.press_key_down("w")
             time.sleep(0.2)
-            if not cfg.cloud_game_enable and not cfg.weekly_divergent_stable_mode:
+            if get_control_backend(cfg) != "cloud" and not cfg.weekly_divergent_stable_mode:
                 auto.press_key_down("shift")
             start_time = time.monotonic()
             while time.monotonic() - start_time < 3:  # 最多等待3秒
@@ -733,7 +714,7 @@ class DivergentUniverse:
                 log.info("未检测到敌对目标")
             time.sleep(0.8)
             auto.press_key_up("w")
-            if not cfg.cloud_game_enable and not cfg.weekly_divergent_stable_mode:
+            if get_control_backend(cfg) != "cloud" and not cfg.weekly_divergent_stable_mode:
                 auto.press_key_up("shift")
 
             if auto.find_element("./assets/images/share/base/F.png", "image", 0.9, crop=(998.0 / 1920, 473.0 / 1080, 392.0 / 1920, 296.0 / 1080)) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
@@ -985,7 +966,7 @@ class DivergentUniverse:
     def process_random_door(self, stable_mode=False, timeout=15):
         if self.stage_finish:
             return True
-        if cfg.cloud_game_enable or cfg.weekly_divergent_stable_mode:
+        if get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
             stable_mode = True
         window = Screenshot.get_window(cfg.game_title_name)
         win_x, _, width, _ = Screenshot.get_window_region(window)
@@ -1541,11 +1522,12 @@ class DivergentUniverse:
 
     @staticmethod
     def reveal_event_confirm():
-        for attempt in range(7):
+        max_drags = 2
+        for attempt in range(max_drags + 1):
             # 与后续点击使用相同的识别范围和包含匹配，兼容按钮位置变化及 OCR 合并文字。
             if auto.find_element("确定", "text", max_retries=2, retry_delay=0.5, include=True):
                 return True
-            if attempt == 6:
+            if attempt == max_drags:
                 break
             # 事件背景和选中框有动画。松手前停顿消除惯性，再重新识别按钮，
             # 避免把背景持续变化误判为列表还在移动。

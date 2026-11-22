@@ -7,6 +7,7 @@ import android.os.Process;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.march7th.deviceservice.core.DeviceService;
+import org.march7th.deviceservice.core.GameAudio;
 import org.march7th.deviceservice.core.Logger;
 import org.march7th.deviceservice.protocol.Handshake;
 import org.march7th.deviceservice.protocol.Message;
@@ -32,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** APK 专用的单会话传输。首个连接通过 S1 握手后关闭监听，断线即善后并退出。 */
 public final class AppServer {
     public static final String BUSY = "service_busy";
+    public static final String ROOT_STDIN_READY = "M7A_APP_STDIN_READY";
     private static final long START_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(12);
 
     private final ServerSocket listener;
@@ -78,7 +80,18 @@ public final class AppServer {
         return listener.getLocalPort();
     }
 
-    /** Binder 死亡和 Root 管道 EOF 都走这里。中断收发，等待正在处理的命令结束。 */
+    /** App 重开时恢复音频，使用与正常运行相同的实例锁。 */
+    public static void recoverAudio() throws IOException, InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!Main.acquireInstanceLock(false)) {
+            if (!CleanupHandoff.pauseUntil(deadline)) {
+                throw new IOException(BUSY);
+            }
+        }
+        new GameAudio().restorePending();
+    }
+
+    /** 持有者断开时中断收发，等待正在处理的命令结束。 */
     public void stop() {
         if (!stopping.compareAndSet(false, true)) {
             return;
@@ -185,15 +198,30 @@ public final class AppServer {
         }
     }
 
-    /** 已获授权的 su 入口。令牌走 stdin，关闭管道时结束租约。 */
+    /** Root 和 Shizuku 共用的 shell UID 入口。令牌走 stdin，关闭管道时结束租约。 */
     @SuppressWarnings("deprecation")
     public static void main(String[] args) {
-        if (Process.myUid() != Process.SHELL_UID || args.length != 1) {
+        int uid = Process.myUid();
+        boolean recoverAudioOnly = args.length == 2 && "--recover-audio".equals(args[1]);
+        if (uid != Process.SHELL_UID || (args.length != 1 && !recoverAudioOnly)) {
+            Logger.w("invalid app service entry: uid=" + uid + ", argc=" + args.length);
             System.exit(2);
         }
         Looper.prepareMainLooper();
+        if (recoverAudioOnly) {
+            try {
+                recoverAudio();
+                System.exit(0);
+            } catch (Exception error) {
+                Logger.e("cannot recover game audio", error);
+                System.exit(3);
+            }
+            return;
+        }
         BufferedReader owner = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         try {
+            System.out.println(ROOT_STDIN_READY);
+            System.out.flush();
             AppServer server = start(args[0], owner.readLine());
             System.out.println("M7A_APP_PORT " + server.port());
             System.out.flush();
@@ -213,7 +241,7 @@ public final class AppServer {
             if (BUSY.equals(error.getMessage())) {
                 System.out.println("M7A_APP_BUSY");
             }
-            Logger.e("cannot start Root service", error);
+            Logger.e("cannot start app service", error);
             System.exit(3);
         }
     }
