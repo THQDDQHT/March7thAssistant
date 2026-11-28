@@ -21,12 +21,12 @@ from module.llm_agent.errors import reraise_passthrough
 from module.llm_agent.guard import RULE_INVALID_ACTION, Guard, Verdict
 from module.llm_agent.observe import observe
 from module.logger import log
+from utils import paths
 from utils.pause import pause_ctl
 
 ANY_KNOWN = "ANY_KNOWN"
 
 SCREENS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "assets", "config", "screens.json")
-RECORD_ROOT = os.path.join("logs", "llm_takeover")
 # 每个动作执行后等待界面变化的时间（秒）
 SETTLE_SECONDS = 1.5
 # 写进历史的最多步数（历史只保留文字，控制 token 消耗）
@@ -47,7 +47,9 @@ class Recorder:
     写记录失败不能影响接管本身；落盘前会把文本里的 API key 替换成 ***。
     """
 
-    def __init__(self, root: str = RECORD_ROOT, api_key: Optional[str] = None):
+    def __init__(self, root: Optional[str] = None, api_key: Optional[str] = None):
+        if root is None:
+            root = os.path.join(paths.logs_dir(), "llm_takeover")
         self._api_key = api_key
         stamp = time.strftime("%Y%m%d-%H%M%S")
         path = os.path.join(root, stamp)

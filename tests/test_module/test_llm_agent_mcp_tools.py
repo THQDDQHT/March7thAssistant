@@ -1326,7 +1326,7 @@ class TestOffline:
         image_path = tmp_path / "shot.png"
         Image.new("RGB", (100, 100)).save(image_path)
         tools = mt.McpTools(offline_image=str(image_path), root=str(tmp_path), observer=lambda grid: make_obs())
-        assert tools.recorder.base_dir == os.path.join(str(tmp_path), "logs", "mcp_agent", "offline")
+        assert tools.recorder.base_dir == os.path.join(str(tmp_path), "userdata", "logs", "mcp_agent", "offline")
 
     def test_status_says_offline(self, offline):
         tools, _ = offline

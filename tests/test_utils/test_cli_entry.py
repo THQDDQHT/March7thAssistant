@@ -1,5 +1,6 @@
 # coding:utf-8
 """utils/cli_entry.py 非提权入口测试：提权运行（用假启动器代替 UAC）、跟随输出、控制指令、状态查询。"""
+import gettext
 import io
 import json
 import os
@@ -13,9 +14,10 @@ from pathlib import Path
 import pytest
 
 import utils.schedule as schedule
-from utils import cli_entry, runs, uac_free
+from utils import cli_entry, paths, runs, uac_free
 from utils.admin import ERROR_CANCELLED, is_user_admin
 from utils.pause import CONTROL_FILE_ENV, PauseController, read_state
+from utils.tasks import AVAILABLE_TASKS
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -23,6 +25,7 @@ REPO = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def workdir(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runs.paths, "_layout", runs.paths.select(tmp_path, tmp_path))
     saved = os.environ.pop(CONTROL_FILE_ENV, None)
     yield tmp_path
     os.environ.pop(CONTROL_FILE_ENV, None)
@@ -338,6 +341,14 @@ class TestControl:
         assert read_state(runs.run_file("20261030-000001-aaaa", ".control")) is None
 
 
+@pytest.fixture(autouse=True)
+def isolated_install(tmp_path, monkeypatch):
+    monkeypatch.setenv("M7A_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "local"))
+    monkeypatch.delenv(paths.SESSION_ENV, raising=False)
+
+
 def _run_main(*args):
     env = dict(os.environ, MARCH7TH_CONFIG_READONLY="1")
     return subprocess.run([sys.executable, str(REPO / "main.py"), *args], capture_output=True, timeout=120, env=env)
@@ -415,21 +426,25 @@ class TestReadOnlyCommands:
         assert {"id": "daily"}.items() <= next(t for t in tasks if t["id"] == "daily").items()
 
     @pytest.mark.parametrize("lang", ["zh_CN", "zh_TW", "en_US", "ja_JP", "ko_KR"])
-    def test_list_json_with_explicit_language_and_missing_translation(self, lang):
+    def test_list_json_with_explicit_language_and_missing_translation(self, lang, compiled_locales):
         # 在独立进程中指定语言，并强制增加一个缺译任务，覆盖目录完整后的缺译路径。
         code = (
             "import runpy, sys; import module.localization as loc; import utils.tasks as tasks; "
-            "load = loc.load_language; loc.load_language = lambda: load(sys.argv[1]); "
+            "lang, loc._locale_dir = sys.argv[1:]; "
+            "load = loc.load_language; loc.load_language = lambda: load(lang); "
             "tasks.AVAILABLE_TASKS['missing'] = '测试缺失译文'; "
             "sys.argv = ['main.py', '--list', '--json']; runpy.run_path('main.py', run_name='__main__')"
         )
-        result = subprocess.run([sys.executable, "-c", code, lang], cwd=REPO,
+        result = subprocess.run([sys.executable, "-c", code, lang, str(compiled_locales)], cwd=REPO,
                                 capture_output=True, timeout=120,
                                 env=dict(os.environ, MARCH7TH_CONFIG_READONLY="1"))
         assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
         tasks = json.loads(result.stdout)
         assert all(set(task) == {"id", "name"} for task in tasks)
         assert {"daily", "character_export", "missing"} <= {task["id"] for task in tasks}
+        catalog = gettext.translation("march7th", compiled_locales, languages=[lang])
+        daily = next(task for task in tasks if task["id"] == "daily")
+        assert daily["name"] == catalog.gettext(AVAILABLE_TASKS["daily"])
 
     def test_missing_translation_does_not_initialize_logger(self):
         code = ("import sys; import module.localization as loc; "
@@ -445,8 +460,29 @@ class TestReadOnlyCommands:
         assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
         assert isinstance(json.loads(result.stdout)["workflows"], list)
 
+    @pytest.mark.parametrize("backend", ["local", "cloud", "adb"])
+    def test_saved_accounts_in_readonly_queries(self, backend):
+        from module.accounts.files import write_yaml
+
+        root = Path(os.environ["M7A_DATA_DIR"])
+        uid = "100000789"
+        write_yaml(root / "config.yaml", {"control_backend": backend, "auto_set_game_path_enable": False})
+        index = root / "accounts" / "accounts.yaml"
+        write_yaml(index, {"enabled": True, "current": uid, "accounts": [{"uid": uid, "name": "示例主号"}]})
+        before = index.read_bytes()
+        query = _run_main("--status")
+        assert query.returncode == 0, query.stderr.decode("utf-8", "replace")
+        assert json.loads(query.stdout)["accounts"] == {
+            "enabled": True, "effective": sys.platform == "win32" and backend == "local",
+            "current": uid, "list": [{"uid": uid, "name": "示例主号", "rotate": True}]}
+        listing = _run_main("--list", "--json")
+        assert listing.returncode == 0 and any(row["id"] == "daily" for row in json.loads(listing.stdout))
+        assert list(index.parent.iterdir()) == [index] and index.read_bytes() == before
+        assert not (root / "backup" / ".accounts.lock").exists()
+
     def test_status_json(self):
-        config = REPO / "config.yaml"
+        root = Path(os.environ["M7A_DATA_DIR"])
+        config = root / "config.yaml"
         before = config.read_bytes() if config.exists() else None
         result = _run_main("--status")
         assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
@@ -455,7 +491,13 @@ class TestReadOnlyCommands:
         for key in ("version", "install_dir", "first_run_completed", "game_path_exists", "active_run",
                     "recent_runs", "runs_dir", "install_registry", "agent_skill", "elevation", "uac_free"):
             assert key in status
+        assert status["accounts"] == {"enabled": False, "effective": False, "current": None, "list": []}
         assert status["install_dir"] == str(REPO)
+        assert status["data_dir"] == str(root)
+        assert status["data_layout"] == "custom"
+        assert status["config_file"] == str(config)
+        assert status["logs_dir"] == str(root / "logs")
+        assert status["runs_dir"] == str(root / "logs" / "runs")
         # 源码运行不碰开发者自己技能目录里的副本（同步只在打包版执行）
         assert status["agent_skill_copies"] == []
         after = config.read_bytes() if config.exists() else None
@@ -470,7 +512,7 @@ class TestReadOnlyCommands:
         """回归：入口转交的进程没拿到管理员权限时（如免 UAC 计划任务被改成不以最高权限运行），
         不能再转交一次，否则会不断重复启动自己"""
         run_id = runs.new_run_id()
-        runs_path = REPO / "logs" / "runs"
+        runs_path = Path(os.environ["M7A_DATA_DIR"]) / "logs" / "runs"
         try:
             result = _run_main("--workflow-name", "__不存在的流程__", "--run-id", run_id, "--non-interactive")
             assert result.returncode == runs.EXIT_ELEVATION_FAILED

@@ -9,13 +9,15 @@ from module.notification.notification import NotificationLevel
 from tasks.base.base import Base
 from tasks.base.task_steps import optional_reward
 from utils.date import Date
+from module.overview import plan
+from utils.game_key_templates import find_interact_prompt
 from typing import Literal, Tuple, Optional
 import numpy as np
 import time
 import os
 import re
 from tasks.power.power import Power
-from tasks.weekly.weekly_reward import wait_for_weekly_reward
+from tasks.weekly.weekly_reward import claim_weekly_reward
 
 
 class DivergentUniverse:
@@ -31,51 +33,35 @@ class DivergentUniverse:
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
-        if cycle == "weekly":
-            return "divergent_universe_weekly_completed_count", "divergent_universe_weekly_completed_timestamp"
-        return "divergent_universe_daily_completed_count", "divergent_universe_daily_completed_timestamp"
-
-    @staticmethod
-    def _is_count_in_current_cycle(timestamp: float, cycle: Literal["daily", "weekly"]) -> bool:
-        if not timestamp:
-            return False
-
-        if cycle == "weekly":
-            return not Date.is_next_mon_x_am(timestamp, cfg.refresh_hour)
-        return not Date.is_next_x_am(timestamp, cfg.refresh_hour)
+        return plan.count_keys(cycle)
 
     @staticmethod
     def get_recorded_run_count(cycle: Literal["daily", "weekly"], sync: bool = True) -> int:
-        count_key, timestamp_key = DivergentUniverse._get_count_config(cycle)
-        count = int(cfg.get_value(count_key, 0) or 0)
-        timestamp = float(cfg.get_value(timestamp_key, 0) or 0)
-        count = max(count, 0)
-
-        if not DivergentUniverse._is_count_in_current_cycle(timestamp, cycle):
-            if sync and (count != 0 or timestamp != 0):
-                DivergentUniverse.reset_recorded_run_count(cycle)
-            return 0
-
+        count, needs_reset = plan.current_count(cfg, cycle)
+        if sync and needs_reset:
+            DivergentUniverse.reset_recorded_run_count(cycle)
         return count
 
     @staticmethod
     def reset_recorded_run_count(cycle: Optional[Literal["daily", "weekly"]] = None):
         cycles = (cycle,) if cycle else ("daily", "weekly")
+        values = {}
         for current_cycle in cycles:
             count_key, timestamp_key = DivergentUniverse._get_count_config(current_cycle)
-            cfg.set_value(count_key, 0)
-            cfg.set_value(timestamp_key, 0)
+            values.update({count_key: 0, timestamp_key: 0})
+        cfg.set_values(values)
 
     @staticmethod
     def record_completed_run() -> dict:
         now = time.time()
         counts = {}
+        values = {}
         for cycle in ("daily", "weekly"):
             count_key, timestamp_key = DivergentUniverse._get_count_config(cycle)
-            count = DivergentUniverse.get_recorded_run_count(cycle) + 1
-            cfg.set_value(count_key, count)
-            cfg.set_value(timestamp_key, now)
+            count = DivergentUniverse.get_recorded_run_count(cycle, sync=False) + 1
+            values.update({count_key: count, timestamp_key: now})
             counts[cycle] = count
+        cfg.set_values(values)
         return counts
 
     def start(self, universe_type: Optional[Literal["normal", "cycle"]] = None) -> bool:
@@ -143,15 +129,13 @@ class DivergentUniverse:
         with optional_reward("差分宇宙周期奖励"):
             if not auto.click_element("./assets/images/share/base/RedExclamationMark.png", "image", 0.9, crop=(0 / 1920, 877.0 / 1080, 422.0 / 1920, 202.0 / 1080)):
                 return False
-            if not auto.click_element("./assets/images/zh_CN/universe/one_key_receive.png", "image", 0.9, max_retries=10):
-                return False
-            claimed = wait_for_weekly_reward()
-            if claimed:
-                time.sleep(2)
+            def notify(image):
                 with optional_reward("差分宇宙周期奖励通知"):
-                    Base.send_notification_with_screenshot(cfg.notify_template['SimulatedUniverseRewardClaimed'], NotificationLevel.ALL)
-                auto.click_element("./assets/images/zh_CN/base/click_close.png", "image", 0.8, max_retries=10)
-                time.sleep(1)
+                    Base.send_notification_with_screenshot(
+                        cfg.notify_template['SimulatedUniverseRewardClaimed'], NotificationLevel.ALL, image)
+
+            claimed = claim_weekly_reward(on_receipt=notify)
+            if claimed:
                 auto.press_key("esc")
         return claimed
 
@@ -460,7 +444,7 @@ class DivergentUniverse:
         screen_center_x = win_x + width // 2
         tolerance = width // 12
         fine_tolerance = width // 15
-        f_crop = (1078 / 1920, 595 / 1080, 37 / 1920, 37 / 1080)
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
 
         event_count = 0
         timeout_retries = 0
@@ -533,7 +517,7 @@ class DivergentUniverse:
             else:
                 log.debug("事件已在屏幕中间")
 
-            # 向事件走去，边走边检测F图标和事件位置
+            # 向事件走去，边走边检测交互键和事件位置
             event_interacted = False
 
             timeout = 60 if stable_mode else 15
@@ -550,14 +534,13 @@ class DivergentUniverse:
             try:
                 start_time = time.monotonic()
                 while time.monotonic() - start_time < timeout:
-                    # 检测F交互图标
-                    if auto.find_element("./assets/images/screen/divergent_universe/f.png", "image", 0.9, crop=f_crop):
+                    if find_interact_prompt(auto, interact_key, compact=True):
                         has_f_or_adjusted_in_window = True
-                        log.debug("检测到F交互图标")
+                        log.debug("检测到交互键提示")
                         if not stable_mode:
                             auto.press_key_up("w")
                         if auto.find_element("事件", "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
-                            auto.press_key("f")
+                            auto.press_key(interact_key)
                             time.sleep(2)
                             event_start_time = time.monotonic()
                             # for _ in range(100):
@@ -672,9 +655,9 @@ class DivergentUniverse:
                     return
                 log.info(f"事件超时（第 {timeout_retries}/3 次），重新进入关卡重试")
 
-                if auto.find_element("./assets/images/share/base/F.png", "image", 0.9, crop=(998.0 / 1920, 473.0 / 1080, 392.0 / 1920, 296.0 / 1080)) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
+                if find_interact_prompt(auto, interact_key) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
                     log.info(f"检测到{auto.matched_text}，尝试点击")
-                    auto.press_key("f")
+                    auto.press_key(interact_key)
                     time.sleep(2)
                     for _ in range(100):
                         if self.check_click_close() or self.check_title():
@@ -698,6 +681,16 @@ class DivergentUniverse:
         self.process_leave()
 
     def process_battle_stage(self):
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
+        is_boss = self.current_stage.endswith("|首领")
+        forward_attempts = 0
+
+        def stage_visible(max_retries=1):
+            return auto.find_element(
+                "./assets/images/screen/divergent_universe/stage.png", "image", 0.9,
+                crop=(33 / 1920, 52 / 1080, 68 / 1920, 60 / 1080), max_retries=max_retries, retry_delay=0.5,
+            )
+
         for _ in range(3):
             time.sleep(2)
             enemy_crop = (675 / 1920, 41 / 1080, 274 / 1920, 37 / 1080)
@@ -717,9 +710,9 @@ class DivergentUniverse:
             if get_control_backend(cfg) != "cloud" and not cfg.weekly_divergent_stable_mode:
                 auto.press_key_up("shift")
 
-            if auto.find_element("./assets/images/share/base/F.png", "image", 0.9, crop=(998.0 / 1920, 473.0 / 1080, 392.0 / 1920, 296.0 / 1080)) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
+            if find_interact_prompt(auto, interact_key) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
                 log.info(f"检测到{auto.matched_text}，尝试点击")
-                auto.press_key("f")
+                auto.press_key(interact_key)
                 time.sleep(2)
                 for _ in range(100):
                     if self.check_click_close() or self.check_title():
@@ -734,7 +727,7 @@ class DivergentUniverse:
             for _ in range(5):
                 auto.press_mouse()
                 time.sleep(0.5)
-                if not auto.find_element("./assets/images/screen/divergent_universe/stage.png", "image", 0.9, crop=(33 / 1920, 52 / 1080, 68 / 1920, 60 / 1080)):
+                if not stage_visible():
                     break
             for _ in range(100):
                 if self.check_click_close() or self.check_title():
@@ -746,13 +739,13 @@ class DivergentUniverse:
                 return
 
             # 进入战斗失败，尝试重新进入
-            if auto.find_element("./assets/images/screen/divergent_universe/stage.png", "image", 0.9, crop=(33 / 1920, 52 / 1080, 68 / 1920, 60 / 1080)):
+            if stage_visible():
                 auto.press_key("s")
                 log.info("尝试进入战斗")
                 for _ in range(5):
                     auto.press_mouse()
                     time.sleep(0.5)
-                    if not auto.find_element("./assets/images/screen/divergent_universe/stage.png", "image", 0.9, crop=(33 / 1920, 52 / 1080, 68 / 1920, 60 / 1080)):
+                    if not stage_visible():
                         break
                 for _ in range(100):
                     if self.check_click_close() or self.check_title():
@@ -761,7 +754,21 @@ class DivergentUniverse:
                         break
                 if self.stage_finish:
                     return
-                if auto.find_element("./assets/images/screen/divergent_universe/stage.png", "image", 0.9, crop=(33 / 1920, 52 / 1080, 68 / 1920, 60 / 1080)):
+                on_stage = stage_visible(max_retries=2 if is_boss else 1)
+                if is_boss:
+                    while on_stage and forward_attempts < 5:
+                        forward_attempts += 1
+                        log.info(f"前进 1 秒接近首领（{forward_attempts}/5）")
+                        moved = auto.press_key("w", 1)
+                        on_stage = stage_visible(max_retries=2)
+                        if on_stage and moved is not False:
+                            auto.press_mouse()
+                            time.sleep(1)
+                            on_stage = stage_visible(max_retries=2)
+                    if not on_stage:
+                        self.process_stage = True
+                        return
+                if on_stage:
                     if self.process_re_enter():
                         return
                     continue
@@ -772,12 +779,13 @@ class DivergentUniverse:
         self.process_stage = True
 
     def process_battle_stage_finish(self):
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         time.sleep(2)
         self.process_stage = False
 
-        if auto.find_element("./assets/images/share/base/F.png", "image", 0.9, crop=(998.0 / 1920, 473.0 / 1080, 392.0 / 1920, 296.0 / 1080)) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
+        if find_interact_prompt(auto, interact_key) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
             log.info(f"检测到{auto.matched_text}，尝试点击")
-            auto.press_key("f")
+            auto.press_key(interact_key)
             time.sleep(2)
             for _ in range(100):
                 if self.check_click_close() or self.check_title():
@@ -788,9 +796,9 @@ class DivergentUniverse:
         if self.process_random_door():
             return
 
-        if auto.find_element("./assets/images/share/base/F.png", "image", 0.9, crop=(998.0 / 1920, 473.0 / 1080, 392.0 / 1920, 296.0 / 1080)) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
+        if find_interact_prompt(auto, interact_key) and auto.find_element(("战利品", "混沌药箱"), "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True):
             log.info(f"检测到{auto.matched_text}，尝试点击")
-            auto.press_key("f")
+            auto.press_key(interact_key)
             time.sleep(2)
             for _ in range(100):
                 if self.check_click_close() or self.check_title():
@@ -904,13 +912,14 @@ class DivergentUniverse:
 
     def process_re_enter(self) -> bool:
         """重新进入关卡；区域编号已变化时返回 True，调用方应停止旧区域流程。"""
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         log.info("尝试重新进入当前关卡")
         for _ in range(3):
             auto.press_key("esc")
             if auto.click_element("暂离", "text", max_retries=10, crop=(1238 / 1920, 859 / 1080, 562 / 1920, 165 / 1080)):
                 screen.wait_for_screen_change("main")
-                if auto.find_element("./assets/images/share/base/F.png", "image", 0.9, crop=(998.0 / 1920, 473.0 / 1080, 392.0 / 1920, 296.0 / 1080)):
-                    auto.press_key("f")
+                if find_interact_prompt(auto, interact_key):
+                    auto.press_key(interact_key)
                     screen.wait_for_screen_change('divergent_main')
                 screen.change_to("divergent_mode_select")
                 if auto.click_element("继续进度", "text", crop=(39 / 1920, 215 / 1080, 748 / 1920, 597 / 1080)):
@@ -1016,8 +1025,8 @@ class DivergentUniverse:
                 finally:
                     auto.press_key_up(key)
 
-        # 向随意门走去，边走边检测F图标和门的位置
-        f_crop = (1078 / 1920, 595 / 1080, 37 / 1920, 37 / 1080)
+        # 向随意门走去，边走边检测交互键和门的位置
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         door_crop = (1146 / 1920, 585 / 1080, 57 / 1920, 57 / 1080)
 
         if stable_mode:
@@ -1041,19 +1050,18 @@ class DivergentUniverse:
             while time.monotonic() - start_time < timeout:
                 # time.sleep(0.1)
 
-                # 检测F交互图标
-                if auto.find_element("./assets/images/screen/divergent_universe/f.png", "image", 0.9, crop=f_crop):
-                    log.debug("检测到F交互图标")
+                if find_interact_prompt(auto, interact_key, compact=True):
+                    log.debug("检测到交互键提示")
                     if not stable_mode:
                         auto.press_key_up("w")
                         # auto.press_key_up("shift")
 
                     if auto.find_element("./assets/images/screen/divergent_universe/door.png", "image", 0.9, crop=door_crop):
-                        auto.press_key("f")
-                        auto.press_key("f")
-                        auto.press_key("f")
-                        auto.press_key("f")
-                        auto.press_key("f")
+                        auto.press_key(interact_key)
+                        auto.press_key(interact_key)
+                        auto.press_key(interact_key)
+                        auto.press_key(interact_key)
+                        auto.press_key(interact_key)
                         time.sleep(2)
                         if auto.find_element("./assets/images/screen/divergent_universe/stage.png", "image", 0.9, crop=(33 / 1920, 52 / 1080, 68 / 1920, 60 / 1080)):
                             return False
@@ -1755,7 +1763,7 @@ class DivergentUniverse:
         """
         if game_option_enabled(cfg, "auto_battle_detect_enable") and auto.find_element("./assets/images/share/base/not_auto.png", "image", 0.9, crop=(0.0 / 1920, 903.0 / 1080, 144.0 / 1920, 120.0 / 1080)):
             log.info("尝试开启自动战斗")
-            auto.press_key(cfg.get_value("hotkey_auto_battle", "v"))
+            auto.press_key(cfg.get_game_hotkey("hotkey_auto_battle", "v"))
             return True
         return False
 

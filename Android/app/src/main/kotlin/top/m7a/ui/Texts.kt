@@ -7,6 +7,7 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringArrayResource
 import androidx.compose.ui.res.stringResource
+import top.m7a.BuildTargetScheme
 import top.m7a.Catalog
 import top.m7a.GameState
 import top.m7a.InstanceType
@@ -35,6 +36,7 @@ internal val TaskId.title: Int
         TaskId.ROUTINE -> R.string.routine
         TaskId.DAILY -> R.string.daily
         TaskId.POWER -> R.string.power
+        TaskId.REDEEM -> R.string.redemption
     }
 
 internal val TaskId.icon: ImageVector
@@ -42,10 +44,13 @@ internal val TaskId.icon: ImageVector
         TaskId.ROUTINE -> M7Icons.Routine
         TaskId.DAILY -> M7Icons.Daily
         TaskId.POWER -> M7Icons.Bolt
+        TaskId.REDEEM -> M7Icons.Ticket
     }
 
 internal val StepId.title: Int
     get() = when (this) {
+        StepId.REDEMPTION -> R.string.redemption
+        StepId.BUILD_TARGET -> R.string.step_build_target
         StepId.ECHO -> R.string.instance_echo
         StepId.POWER -> R.string.power
         StepId.REWARDS -> R.string.rewards
@@ -164,6 +169,18 @@ internal val InstanceType.title: Int
         InstanceType.ORNAMENT -> R.string.instance_ornament
     }
 
+internal val BuildTargetScheme.title: Int
+    get() = when (this) {
+        BuildTargetScheme.INSTANCE -> R.string.build_target_scheme_instance
+        BuildTargetScheme.DROP -> R.string.build_target_scheme_drop
+    }
+
+internal val BuildTargetScheme.detail: Int
+    get() = when (this) {
+        BuildTargetScheme.INSTANCE -> R.string.build_target_scheme_instance_detail
+        BuildTargetScheme.DROP -> R.string.build_target_scheme_drop_detail
+    }
+
 /** 出错后界面能直接带用户去的地方。 */
 internal enum class ErrorFix { NONE, GUIDE, LOGS, APP_SETTINGS }
 
@@ -197,6 +214,9 @@ internal fun errorInfo(
     "root_unavailable" -> ErrorInfo(R.string.error_root_title, R.string.error_root_advice, ErrorFix.GUIDE)
     "game_not_installed" -> ErrorInfo(R.string.error_game_title, R.string.error_game_advice, ErrorFix.NONE)
     "game_exited" -> ErrorInfo(R.string.error_game_exited_title, R.string.error_game_exited_advice, ErrorFix.LOGS)
+    "display_failed" -> ErrorInfo(R.string.error_display_failed_title, R.string.error_display_failed_advice, ErrorFix.LOGS)
+    "frame_timeout" -> ErrorInfo(R.string.error_frame_timeout_title, R.string.error_frame_timeout_advice, ErrorFix.LOGS)
+    "virtual_display_black" -> ErrorInfo(R.string.error_virtual_display_black_title, R.string.error_virtual_display_black_advice, ErrorFix.LOGS)
     "game_start_timeout" -> ErrorInfo(
         R.string.error_game_start_timeout_title, R.string.error_game_start_timeout_advice, ErrorFix.LOGS,
         additionalAdvice = R.string.error_honor_smart_resolution_advice.takeIf {

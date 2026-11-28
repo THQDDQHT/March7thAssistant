@@ -438,22 +438,40 @@ class TestRealConfig:
 
 
 class TestOfflineMode:
-    @pytest.fixture
-    def fake_root(self, tmp_path):
+    @pytest.fixture(params=["legacy", "userdata", "pending_logs", "custom"])
+    def fake_root(self, tmp_path, monkeypatch, request):
         root = tmp_path / "root"
         (root / "assets" / "config").mkdir(parents=True)
         shutil.copyfile(EXAMPLE, root / "assets" / "config" / "config.example.yaml")
         shutil.copyfile(VERSION, root / "assets" / "config" / "version.txt")
         text = open(EXAMPLE, encoding="utf-8").read().replace("use_fuel: False", "use_fuel: true")  # 真实配置里有个和默认值不同的键
-        (root / "config.yaml").write_text(text, encoding="utf-8")
+        mode = request.param
+        data = root if mode == "legacy" else root / "userdata"
+        if mode == "custom":
+            data = tmp_path / "custom-data"
+            monkeypatch.setenv("M7A_DATA_DIR", str(data))
+        data.mkdir(exist_ok=True)
+        real_file = data / "config.yaml"
+        real_file.write_text(text, encoding="utf-8")
+        logs = (root if mode == "pending_logs" else data) / "logs"
+        logs.mkdir()
+        if mode == "pending_logs":
+            (data / "migration.json").write_text(json.dumps({"pending": ["logs"]}), encoding="utf-8")
         image = tmp_path / "shot.png"
         Image.new("RGB", (64, 64)).save(image)
-        return root, image
+        return root, image, real_file, logs
+
+    def test_live_tools_find_existing_account_records(self, fake_root):
+        root, _, _, logs = fake_root
+        records = logs / "mcp_agent"
+        records.mkdir()
+        (records / "accounts.json").write_text(json.dumps({"111111111": "账号甲"}), encoding="utf-8")
+        tools = mt.McpTools(root=str(root))
+        assert tools.tracker.name_of("111111111") == "账号甲"
 
     def test_offline_writes_only_to_temp_copy(self, fake_root, monkeypatch):
         from module.config.config import Config
-        root, image = fake_root
-        real_file = root / "config.yaml"
+        root, image, real_file, logs = fake_root
         before = real_file.read_bytes()
         monkeypatch.setenv("MARCH7TH_CONFIG_READONLY", "1")  # 离线 server 就是这个环境
         previous = Config._readonly
@@ -461,7 +479,7 @@ class TestOfflineMode:
         out = tools.set_m7a_config("forgottenhall_enable", True).text
         assert "forgottenhall_enable：false → true" in out and "离线模式" in out
         assert real_file.read_bytes() == before                                # 真实文件一个字节都没动
-        copy_path = root / "logs" / "mcp_agent" / "offline" / "config_copy" / "config.yaml"
+        copy_path = logs / "mcp_agent" / "offline" / "config_copy" / "config.yaml"
         assert "forgottenhall_enable: true" in copy_path.read_text(encoding="utf-8")
         copy_text = copy_path.read_text(encoding="utf-8")
         assert "use_fuel: true" in copy_text                                   # 副本是真实配置的拷贝
@@ -470,7 +488,7 @@ class TestOfflineMode:
         assert tools.get_m7a_config(["forgottenhall_enable"]).text == "forgottenhall_enable = true"
 
     def test_offline_copy_is_refreshed_from_real_file_on_start(self, fake_root, monkeypatch):
-        root, image = fake_root
+        root, image, _, _ = fake_root
         monkeypatch.setenv("MARCH7TH_CONFIG_READONLY", "1")
         tools = mt.McpTools(offline_image=str(image), root=str(root), observer=lambda grid: None)
         tools.set_m7a_config("forgottenhall_enable", True)

@@ -16,7 +16,7 @@ from tasks.reward.menu_alert import menu_alert
 from tasks.reward.receipt import RewardError, notify_reward
 from tasks.reward.sms import close_sms_receipt, find_thread_title, first_unblocked_thread
 from tasks.touch import daily
-from utils.date import Date
+from module.overview import plan
 from utils.image_utils import ImageUtils
 
 
@@ -43,6 +43,10 @@ MESSAGE_STICKERS = (872 / 1920, 749 / 1080, 796 / 1920, 62 / 1080)
 
 class MessageTimeout(RewardError):
     """单个短信会话超时。"""
+
+
+class MessageNotVisible(RewardError):
+    """联系人有未读短信，但会话不在当前可视范围内。"""
 
 
 def _confirm_item_reward():
@@ -269,7 +273,7 @@ def _open_unread_message(avoid=()):
         if not thread:
             if avoid:
                 return False
-            raise RewardError("联系人有红点，但未找到待处理会话")
+            raise MessageNotVisible("联系人有红点，但未找到待处理会话")
     if not auto.click_element_with_pos(thread, offset=(24, 0)):
         raise RewardError("未读会话无法点击")
     if not auto.find_element(f"{IMAGE_ROOT}/message_pending.png", "image", 0.9, crop=MESSAGE_PENDING,
@@ -286,9 +290,17 @@ def claim_messages():
     timed_out = 0
     blocked_titles = set()
     drags = 0
+    search_error = None
     try:
         for _ in range(30):
-            if (not timed_out and _message_pending()) or _open_unread_message(blocked_titles):
+            try:
+                opened = (not timed_out and _message_pending()) or _open_unread_message(blocked_titles)
+            except MessageNotVisible as error:
+                # 联系人展开后可能把待回复会话挤到屏幕外，交给同一轮的有界下滑扫描。
+                search_error = error
+                opened = False
+            if opened:
+                search_error = None
                 try:
                     result = _finish_message()
                     received += bool(result)
@@ -324,6 +336,8 @@ def claim_messages():
     finally:
         if received:
             notify_reward(auto, f"处理了 {completed} 个短信会话，领取 {received} 次奖励")
+    if search_error is not None:
+        raise search_error
     log.info(f"本次已处理 {completed} 个短信会话" if completed else "本次未发现待处理短信")
     if timed_out:
         raise RewardError(f"有 {timed_out} 个短信会话超时")
@@ -365,10 +379,12 @@ def run_daily_training(*, on_summary=None):
     return daily.run(complete_training=True, on_summary=on_summary)
 
 
-def routine(*, on_summary=None, full_run=False, on_step=None):
+def routine(*, on_summary=None, full_run=False, on_step=None, only=None):
     """on_step(name, state, summary) 转发 run_steps 的步骤事件，summary 是该步的一行摘要。"""
     from tasks.touch import power
     from tasks.power.policy import SupportDemand
+    from tasks.daily.redemption import Redemption
+    from tasks.daily.buildtarget import BuildTarget
 
     summaries = []
     step_summaries = {}
@@ -383,21 +399,23 @@ def routine(*, on_summary=None, full_run=False, on_step=None):
             step_summaries[name] = text
         return collect
 
-    steps = []
     demand = SupportDemand()
 
     def query_support():
         demand.pending = daily.support_demand(full_run=full_run).pending
 
-    if cfg.power_enable:
-        steps.append(("查询支援实训", query_support))
-        if cfg.echo_of_war_enable and (not full_run or Date.is_next_mon_x_am(cfg.echo_of_war_timestamp, cfg.refresh_hour)):
-            steps.append(("历战余响", lambda: power.run_weekly_echo(borrow_for_daily=demand)))
-        steps.append(("清体力", lambda: power.run(borrow_for_daily=demand, on_summary=collector("清体力"))))
-    if cfg.reward_enable:
-        steps.append(("日常领奖", claim))
-    steps.append(("每日实训", lambda: daily.run(complete_training=True, full_run=full_run,
-                                               on_summary=collector("每日实训"))))
+    actions = {
+        "redemption": Redemption.get,
+        "build_target": BuildTarget.init_build_targets,
+        "support": query_support,
+        "echo": lambda: power.run_weekly_echo(borrow_for_daily=demand),
+        "power": lambda: power.run(borrow_for_daily=demand, on_summary=collector("清体力")),
+        "reward": claim,
+        "daily": lambda: daily.run(complete_training=True, full_run=full_run, on_summary=collector("每日实训")),
+    }
+    steps = plan.select_steps(plan.TOUCH, cfg, actions, touch=True, full_run=full_run, only=only)
+    if only is not None and not steps:
+        return False
 
     def report(name, state):
         on_step(name, state, step_summaries.get(name))

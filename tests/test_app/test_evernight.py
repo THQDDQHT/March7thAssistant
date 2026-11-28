@@ -1,20 +1,21 @@
 """Exercise the Easter egg and theme preferences through the real window."""
 import sys
-from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QIcon, QPalette, QPixmap, QShortcut
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QWidget
 from qfluentwidgets import Theme, isDarkTheme, qconfig, setTheme, themeColor
 
-from app.common.evernight import EVEY_ANIMATION, EVERNIGHT_AVATAR, EVERNIGHT_BANNER, EvernightEasterEgg
+from app.common.evernight import EVEY_ANIMATION, EvernightEasterEgg
+from app.common.mascot import Mascot, load_mascot
 from app.common.theme_assets import application_icon_path
-from app.common.accent import EVERNIGHT_RED, MARCH7TH_PINK, accent_color
+from app.common.accent import EVERNIGHT_RED, MARCH7TH_PINK
 from app.common.window_icon import set_application_icon
 from app.components.evey_animation import EveyAnimation
+from app.overview.style import animations_enabled
 from module.config import cfg
 from tests.test_app.test_language_switch import window, switch_language
 
@@ -44,6 +45,34 @@ def test_two_five_click_windows_and_expired_sequence(times, warnings, unlocked):
     assert EvernightEasterEgg().unlocked is False
 
 
+@pytest.mark.parametrize('times,warnings,unlocked', [
+    (list(range(9)), 0, False),
+    (list(range(10)), 1, False),
+    ([0, 1, 2, 3, 4, 5, 6, 7, 8, 10], 1, False),
+    ([0, 1, 2, 3, 4, 5, 6, 7, 8, 10.001], 0, False),
+    ([0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], 1, False),
+    (list(range(10)) + [10, 11, 12, 13, 14], 1, True),
+    (list(range(10)) + [10, 11, 12, 13, 14.001], 1, False),
+])
+def test_mascot_needs_ten_clicks_in_ten_seconds_then_five_more(times, warnings, unlocked):
+    clock = iter(times)
+    state = EvernightEasterEgg(clock=lambda: next(clock))
+    results = [state.record_click('mascot') for _ in times]
+    assert state.unlocked is unlocked
+    assert results.count('warning') == warnings
+    assert results.count('unlocked') == int(unlocked)
+
+
+def test_logo_and_mascot_count_separately_and_share_the_unlock():
+    state = EvernightEasterEgg(clock=lambda: 0.0)
+    assert [state.record_click(source) for source in ['logo'] * 4 + ['mascot'] * 6] == [None] * 10
+    assert state.record_click('logo') == 'warning'
+    assert [state.record_click('mascot') for _ in range(4)] == [None, None, None, 'warning']
+    assert not state.unlocked
+    assert [state.record_click('logo') for _ in range(5)] == [None] * 4 + ['unlocked']
+    assert state.record_click('mascot') is None and state.record_click('logo') is None
+
+
 
 def click_logo(window, qtbot, count=1):
     button = window.titleBar.iconLabel
@@ -52,107 +81,100 @@ def click_logo(window, qtbot, count=1):
         qtbot.wait(10)
 
 
+def click_mascot(window, qtbot, count=1):
+    page = window.homeInterface
+    if window.stackedWidget.currentWidget() is not page:
+        window.stackedWidget.setAnimationEnabled(False)
+        window.switchTo(page)
+    mascot = page.greeting.mascot
+    assert mascot.isVisible()
+    for _ in range(count):
+        qtbot.mouseClick(mascot, Qt.MouseButton.LeftButton)
+        qtbot.wait(10)
 
-def first_card(page):
-    return page.basicInputView.flowLayout.itemAt(0).widget()
+
+UNLOCK_CLICKS = {'logo': 10, 'mascot': 15}
 
 
-def test_home_artwork_crossfades_at_midpoint_without_fading_labels(window, qtbot):
+def click_source(window, qtbot, source, count=None):
+    click = click_logo if source == 'logo' else click_mascot
+    click(window, qtbot, UNLOCK_CLICKS[source] if count is None else count)
+
+
+
+def test_greeting_background_crossfades_at_midpoint_below_text_and_buttons(window, qtbot):
     window.resize(1100, 800)
     setTheme(Theme.DARK)
     click_logo(window, qtbot, 10)
     intro = window._evey_animation
     intro.timeline.pause()
     intro.timeline.setCurrentTime(intro.DURATION_MS // 2 - 1)
-    page = window.homeInterface
-    card = first_card(page)
-    widgets = (page.banner, card.iconWidget)
-    transitions = (page.banner.imageTransition, page._task_icon_transitions[card])
-
-    def pixels(widget):
-        image = widget.grab().toImage()
-        # Sample image areas away from the banner's title, clip edges and hint.
-        return [image.pixelColor(int(image.width() * x), int(image.height() * y)).getRgb()[:3]
-                for x in (0.25, 0.5, 0.75) for y in (0.65, 0.8)]
-
-    before = [pixels(widget) for widget in widgets]
+    greeting = window.homeInterface.greeting
+    fade = greeting.crossfade
+    before = greeting.grab().toImage()
+    mascot = greeting.mascot
+    march7th = mascot._pixmap.cacheKey()
     intro.timeline.setCurrentTime(intro.DURATION_MS // 2)
-    for transition in transitions:
-        transition.animation.pause()
-    QApplication.processEvents()
-    assert page.banner.galleryLabel.text() == '长夜月小助手\nEvernightAssistant'
-    assert all(transition.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-               for transition in transitions)
-
+    fade.animation.pause()
+    assert mascot._pixmap.cacheKey() not in (0, march7th)
+    assert (mascot.animation.state() == mascot.animation.State.Running) == animations_enabled()
+    assert fade.isVisible() and fade.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert greeting._mode() == "evernight"
+    layers = greeting.children()
+    for widget in (greeting.titleLabel, greeting.descriptionLabel, greeting.buttonBox):
+        assert layers.index(fade) < layers.index(widget) and widget.isVisible()
+        assert widget.graphicsEffect() is None
     frames = []
-    for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
-        for transition in transitions:
-            transition.animation.setCurrentTime(round(transition.DURATION_MS * fraction))
-        frames.append([pixels(widget) for widget in widgets])
-
-    for i in range(len(widgets)):
-        def difference(a, b):
-            return sum(abs(x - y) for p, q in zip(a, b) for x, y in zip(p, q))
-
-        # The two banner aspect ratios round to heights one pixel apart; allow
-        # that resampling, but require the first frame to retain the old artwork.
-        assert difference(frames[0][i], before[i]) < difference(frames[-1][i], before[i]) * 0.2
-        assert frames[-1][i] != before[i]
-        for samples in zip(*(frame[i] for frame in frames)):
-            for channel in zip(*samples):
-                start, quarter, middle, three_quarter, end = channel
-                assert abs(middle - (start + end) / 2) <= 3, (type(widgets[i]).__name__, channel)
-                assert min(start, end) - 2 <= quarter <= max(start, end) + 2
-                assert min(quarter, end) - 2 <= three_quarter <= max(quarter, end) + 2
-    assert all(transition.isHidden() and transition._previous is None for transition in transitions)
-    assert intro.DURATION_MS == 5200  # The original intro timing is unchanged.
-
+    for fraction in (0, 0.5, 1):
+        fade.animation.setCurrentTime(round(fade.DURATION_MS * fraction))
+        frames.append(greeting.grab().toImage())
+    point = QPoint(18, greeting.height() - 14)
+    start, middle, end = [frame.pixelColor(point).getRgb()[:3] for frame in frames]
+    assert start == before.pixelColor(point).getRgb()[:3] and start != end
+    assert all(abs(m - (a + b) / 2) <= 2 for a, m, b in zip(start, middle, end))
+    assert fade.isHidden() and fade._previous is None
+    assert intro.DURATION_MS == 5200
 
 
 def test_real_button_changes_all_branding_and_restores_without_starting_tasks(window, qtbot, monkeypatch):
-    from app import home_interface
-    from app.log_interface import GameLogOverlay
-    from app.sub_interfaces.accounts_interface import AccountsCard
-    from app.help_interface import DOC_OF_TAB
+    from app.run.overlay import GameLogOverlay
+    from app.pages.common import is_evernight
+    from app.common.design_tokens import DARK, LIGHT
+    from tests.test_app.test_help_interface import link_colors
     start_task = Mock()
-    monkeypatch.setattr(home_interface, 'start_task', start_task)
+    monkeypatch.setattr(window, 'startFullTask', start_task)
     setTheme(Theme.LIGHT)
-    accounts = window.settingInterface.findChild(AccountsCard)
-    assert (accounts is not None) == (sys.platform == 'win32')
-    tips = (accounts.tipsText, accounts.tipsText2) if accounts is not None else ()
-    for label in tips:
-        label.ensurePolished()
-        assert label.palette().color(QPalette.ColorRole.WindowText).name() == '#f94e9b'
+    accounts = window.accountsInterface
+    normal_style = accounts.runAllButton.property("lightCustomQss")
+    assert not is_evernight()
     overlay = GameLogOverlay()
     qtbot.addWidget(overlay)
     original_overlay_style = overlay.panel.styleSheet()
     window.stackedWidget.setAnimationEnabled(False)
     assert not window._evernight.unlocked
     page = window.homeInterface
-    original_banner = page.banner.banner_image
+    mascot = page.greeting.mascot
+    original_pose = mascot.pose()
     original_icon = window.windowIcon().pixmap(32, 32).toImage()
-    card = first_card(page)
-    original_card_icon = card.iconWidget.pixmap().toImage()
-    action = card.action
     current_page = window.stackedWidget.currentWidget()
     cfg.set_value.reset_mock()
     cfg.set_values.reset_mock()
 
     setTheme(Theme.DARK)
+    dark_style = accounts.runAllButton.property("darkCustomQss")
     click_logo(window, qtbot)
     dark_march_icon = window.windowIcon().pixmap(32, 32).toImage()
     dark_march_titlebar = window.titleBar.iconLabel.pixmap().toImage()
-    dark_march_card = card.iconWidget.pixmap().toImage()
     click_logo(window, qtbot, 3)
     assert not window._evernight.unlocked
-    assert 'March7thAssistant' in page.banner.galleryLabel.text()
+    assert page.greeting._mode() == "dark"
     click_logo(window, qtbot)
-    hint = page.banner.logoHint
-    assert hint.isVisible()
+    hint = page.greeting.logoHint
+    assert hint.isVisible() and mascot.pose() == Mascot.DIZZY
     assert hint.text() == '别晃啦！本姑娘头好晕( ꩜ ᯅ ꩜;)'
     assert '#ff91c1' in hint.styleSheet()
     assert hint.width() >= hint.sizeHint().width()
-    assert page.banner.rect().contains(hint.geometry())
+    assert page.greeting.rect().contains(hint.geometry())
     assert window._evey_animation is None
     click_logo(window, qtbot, 4)
     assert not window._evernight.unlocked
@@ -163,54 +185,52 @@ def test_real_button_changes_all_branding_and_restores_without_starting_tasks(wi
     assert animation is not None
     for moment in (0, animation.DURATION_MS // 2 - 1):
         animation.timeline.setCurrentTime(moment)
-        assert page.banner.galleryLabel.text() == '三月七小助手\nMarch7thAssistant'
+        assert page.greeting._mode() == 'dark'
         assert window.windowTitle() == 'March7th Assistant'
-        assert page.banner.banner_image is original_banner
-        assert card.iconWidget.pixmap().toImage() == dark_march_card
+        assert mascot.pose() == original_pose
         assert window.windowIcon().pixmap(32, 32).toImage() == dark_march_icon
         assert window.titleBar.iconLabel.pixmap().toImage() == dark_march_titlebar
         assert all(art.isHidden() for art in (
             window._evey_title_decoration, window.settingInterface.themeCard.eveyDecoration,
             window._evey_settings_decoration))
         assert qconfig.get(qconfig.themeColor).name() == MARCH7TH_PINK
-        assert all(label.palette().color(QPalette.ColorRole.WindowText).name() == '#f94e9b' for label in tips)
-    from app.common import theme_assets
+        assert accounts.runAllButton.property("darkCustomQss") == dark_style
+    from app.common import evernight_artwork as artwork
     with monkeypatch.context() as midpoint:
-        midpoint.setattr(theme_assets, 'QPixmap', Mock(side_effect=AssertionError('portrait decoding at midpoint')))
-        midpoint.setattr(home_interface.Image, 'open', Mock(side_effect=AssertionError('banner decoding at midpoint')))
+        midpoint.setattr(artwork, '_pixmap', Mock(side_effect=AssertionError('decoration decoded at midpoint')))
         midpoint.setattr(window.stackedWidget, 'setStyleSheet',
                          Mock(side_effect=AssertionError('unchanged parent stylesheet reset at midpoint')))
-        for attr in DOC_OF_TAB:
-            midpoint.setattr(getattr(window.helpInterface, attr), 'setText',
-                             Mock(side_effect=AssertionError('hidden help document parsed at midpoint')))
+        midpoint.setattr('app.help_interface.load_document',
+                         Mock(side_effect=AssertionError('hidden help document parsed at midpoint')))
         animation.timeline.setCurrentTime(animation.DURATION_MS // 2)
     assert window._evey_animation is animation and animation.isVisible()
     assert all(not art.isHidden() for art in (
         window._evey_title_decoration, window.settingInterface.themeCard.eveyDecoration,
         window._evey_settings_decoration))
     assert qconfig.get(qconfig.themeColor).name() == EVERNIGHT_RED
-    assert all(label.palette().color(QPalette.ColorRole.WindowText).name() == themeColor().name() for label in tips)
+    assert is_evernight() and accounts.runAllButton.property("lightCustomQss") != normal_style
     assert 'rgba(241, 140, 185,' not in overlay.panel.styleSheet()
-    assert page.banner.galleryLabel.text() == '长夜月小助手\nEvernightAssistant'
+    assert page.greeting._mode() == 'evernight'
     assert window.windowTitle() == 'Evernight Assistant'
     assert window.titleBar.titleLabel.text() == f'Evernight Assistant {cfg.version}'
-    assert page.banner.banner_image is not original_banner
-    assert card.iconWidget.pixmap().toImage() == QPixmap(EVERNIGHT_AVATAR).toImage()
+    assert mascot.pose() == original_pose and mascot._evernight
+    empty_mascots = ((accounts.empty.mascot, 200), (window.logInterface.historyPage.mascot, 180))
+    for label, height in empty_mascots:
+        evernight = load_mascot(Mascot.OK, height, label.devicePixelRatioF(), evernight=True)
+        assert label.pixmap().cacheKey() == evernight.cacheKey()
     assert window.windowIcon().pixmap(32, 32).toImage() != original_icon
     assert window.windowIcon().pixmap(32, 32).toImage() == QIcon(
         application_icon_path(True)).pixmap(32, 32).toImage()
     assert window.titleBar.iconLabel.pixmap().toImage() == QIcon(
         application_icon_path(True)).pixmap(window.titleBar.iconLabel.size()).toImage()
     assert window.stackedWidget.currentWidget() is current_page
-    # Deferred HTML adopts the current accent before the page's first paint.
+    # The lazily opened manual uses the active palette on its first visit.
     window.switchTo(window.helpInterface)
     qtbot.wait(20)
-    assert page.banner.imageTransition.isHidden()
-    assert all(transition.isHidden() for transition in page._task_icon_transitions.values())
-    assert themeColor().name() in window.helpInterface.tutorialLabel.toHtml()
-    assert MARCH7TH_PINK not in window.helpInterface.tutorialLabel.toHtml()
+    assert page.greeting.crossfade.isHidden()
+    qtbot.waitUntil(lambda: window.helpInterface.current == 'Tutorial')
+    assert link_colors(window.helpInterface.currentPage()) == {DARK.evernight_accent}
     window.switchTo(current_page)
-    assert card.action is action
     qtbot.waitUntil(lambda: window._evey_animation is None, timeout=6500)
     assert window.windowTitle() == 'Evernight Assistant'
     cfg.set_value.assert_not_called()
@@ -223,14 +243,15 @@ def test_real_button_changes_all_branding_and_restores_without_starting_tasks(wi
     assert qconfig.get(qconfig.themeColor).name() == MARCH7TH_PINK
     window.switchTo(window.helpInterface)
     qtbot.wait(20)
-    assert MARCH7TH_PINK in window.helpInterface.tutorialLabel.toHtml()
+    assert link_colors(window.helpInterface.currentPage()) == {LIGHT.deep_pink}
     window.switchTo(current_page)
-    assert all(label.palette().color(QPalette.ColorRole.WindowText).name() == '#f94e9b' for label in tips)
+    assert accounts.runAllButton.property("lightCustomQss") == normal_style
     assert overlay.panel.styleSheet() == original_overlay_style
-    assert page.banner.galleryLabel.text() == '三月七小助手\nMarch7thAssistant'
+    assert page.greeting._mode() == 'light'
     assert window.windowTitle() == 'March7th Assistant'
-    assert page.banner.banner_image is original_banner
-    assert card.iconWidget.pixmap().toImage() == original_card_icon
+    assert mascot.pose() == original_pose and not mascot._evernight
+    for label, height in empty_mascots:
+        assert label.pixmap().cacheKey() == load_mascot(Mascot.OK, height, label.devicePixelRatioF()).cacheKey()
     assert window.windowIcon().pixmap(32, 32).toImage() == original_icon
     assert window.titleBar.iconLabel.pixmap().toImage() == QIcon(
         application_icon_path(False)).pixmap(window.titleBar.iconLabel.size()).toImage()
@@ -243,8 +264,6 @@ def test_real_button_changes_all_branding_and_restores_without_starting_tasks(wi
     assert [call.args for call in cfg.set_value.call_args_list] == [
         ('ui_theme', 'light'), ('ui_theme', 'dark'), ('ui_theme', 'evernight'),
     ]
-    card.action()  # mock only: the complete-run action still dispatches the original task.
-    start_task.assert_called_once_with('main')
 
 
 
@@ -256,6 +275,15 @@ def test_tenth_logo_click_saves_unlock_and_theme(
         window, qtbot, monkeypatch, preference, system_dark, cancel_after_midpoint, cancel_theme):
     from PySide6.QtCore import QSignalBlocker
     from app.tools import check_theme_change
+    play_animation = window._play_evey_animation
+
+    def play_paused_animation():
+        play_animation()
+        if window._evey_animation is not None:
+            window._evey_animation.timeline.pause()
+
+    # 按实际启动回执等待，暂停时间线后再核对动画前半段和中点的状态。
+    monkeypatch.setattr(window, '_play_evey_animation', play_paused_animation)
     monkeypatch.setattr(check_theme_change.darkdetect, 'isDark', lambda: system_dark)
     monkeypatch.setattr(cfg, 'set_value', Mock(side_effect=lambda key, value: cfg.config.__setitem__(key, value)))
     monkeypatch.setattr(cfg, 'set_values', Mock(side_effect=cfg.config.update))
@@ -271,9 +299,8 @@ def test_tenth_logo_click_saves_unlock_and_theme(
     assert not window._evernight.animation_played
     check_theme_change.applyTheme(window)
     original_dark = isDarkTheme()
-    original_banner = window.homeInterface.banner.banner_image
     click_logo(window, qtbot, 5)
-    assert window.homeInterface.banner.logoHint.isVisible()
+    assert window.homeInterface.greeting.logoHint.isVisible()
     click_logo(window, qtbot, 4)
     assert not window._evernight.unlocked and isDarkTheme() is original_dark
     assert window._evey_animation is None
@@ -287,11 +314,11 @@ def test_tenth_logo_click_saves_unlock_and_theme(
     assert combo.currentText() == '长夜'
     cfg.set_value.assert_not_called()
     cfg.set_values.assert_called_once_with({'ui_theme': 'evernight', 'evernight_unlocked': True})
+    qtbot.waitUntil(lambda: window._evey_animation is not None, timeout=5000)
     assert window._evernight.animation_played
-    assert window._evey_animation is not None
     check_theme_change.applyTheme(window, Theme.LIGHT)  # System events cannot override Evernight.
     assert isDarkTheme()
-    assert window.homeInterface.banner.banner_image is original_banner
+    assert window.homeInterface.greeting._mode() == "dark"
     assert window.windowTitle() == 'March7th Assistant'
     if cancel_after_midpoint:
         animation = window._evey_animation
@@ -299,9 +326,8 @@ def test_tenth_logo_click_saves_unlock_and_theme(
         assert window.windowTitle() == 'Evernight Assistant'
     combo.setCurrentIndex(combo.findData(cancel_theme))
     assert window._evey_animation is None
-    assert window.homeInterface.banner.imageTransition.isHidden()
-    assert all(transition.isHidden() and transition._previous is None
-               for transition in window.homeInterface._task_icon_transitions.values())
+    assert window.homeInterface.greeting.crossfade.isHidden()
+    assert window.homeInterface.greeting.crossfade._previous is None
     assert window.windowTitle() == 'March7th Assistant'
     assert isDarkTheme() is (system_dark if cancel_theme == 'auto' else cancel_theme == 'dark')
     writes_before = cfg.set_value.call_count
@@ -319,6 +345,7 @@ def test_tenth_logo_click_saves_unlock_and_theme(
 @pytest.mark.parametrize('last_theme,system_dark', [
     ('evernight', False), ('auto', False), ('auto', True), ('light', True), ('dark', False),
 ])
+@pytest.mark.parametrize('window', [{'test_tray': True}], indirect=True)
 def test_unlocked_theme_survives_settings_reload_and_restart(window, qtbot, monkeypatch, last_theme, system_dark):
     from app.common.evernight_artwork import evernight_artwork
     from app.main_window import MainWindow
@@ -360,6 +387,10 @@ def test_unlocked_theme_survives_settings_reload_and_restart(window, qtbot, monk
     cfg._load_config(None, save=False)
     restarted = MainWindow(start_minimized_to_tray=True)
     qtbot.addWidget(restarted)
+    expected_icon = QIcon(application_icon_path(last_theme == 'evernight')).pixmap(32, 32).toImage()
+    for icon in (restarted.splashScreen.icon(), restarted.windowIcon(), QApplication.windowIcon(), restarted.tray_icon.icon()):
+        assert icon.pixmap(32, 32).toImage() == expected_icon
+    assert restarted.tray_icon.toolTip() == restarted.windowTitle()
     combo = restarted.settingInterface.themeCard.comboBox
     assert [combo.itemData(i) for i in range(combo.count())] == ['auto', 'light', 'dark', 'evernight']
     assert combo.currentData() == last_theme
@@ -372,13 +403,14 @@ def test_unlocked_theme_survives_settings_reload_and_restart(window, qtbot, monk
         combo.setCurrentIndex(combo.findData('evernight'))
         assert cfg._read_file_config()['ui_theme'] == 'evernight'
     assert restarted.windowTitle() == 'Evernight Assistant'
-    assert restarted.homeInterface.banner.galleryLabel.text() == '长夜月小助手\nEvernightAssistant'
+    assert restarted.homeInterface.greeting._mode() == 'evernight'
     assert qconfig.get(qconfig.themeColor).name() == EVERNIGHT_RED
     assert restarted._evey_animation is None
 
 
+@pytest.mark.parametrize('source', ['logo', 'mascot'])
 @pytest.mark.parametrize('writes_suspended', [False, True])
-def test_unlock_can_be_retried_when_config_is_unwritable(window, qtbot, monkeypatch, writes_suspended):
+def test_unlock_can_be_retried_when_config_is_unwritable(window, qtbot, monkeypatch, writes_suspended, source):
     monkeypatch.setattr(cfg, 'set_values', type(cfg).set_values.__get__(cfg))
     cfg.save_config()
     combo = window.settingInterface.themeCard.comboBox
@@ -388,13 +420,13 @@ def test_unlock_can_be_retried_when_config_is_unwritable(window, qtbot, monkeypa
             blocked.setattr(cfg, 'writes_suspended', True)
         else:
             blocked.setattr(cfg, 'save_config', Mock(side_effect=PermissionError('配置文件不可写')))
-        click_logo(window, qtbot, 10)
+        click_source(window, qtbot, source)
     assert not window._evernight.unlocked
     assert combo.findData('evernight') < 0 and combo.currentData() == previous
     assert cfg.get_value('evernight_unlocked') is False
     assert cfg.get_value('ui_theme') == previous
 
-    click_logo(window, qtbot, 10)
+    click_source(window, qtbot, source)
     assert combo.currentData() == 'evernight'
     assert cfg._read_file_config()['evernight_unlocked'] is True
 
@@ -436,7 +468,7 @@ def test_evey_artwork_positions_preserve_controls(window, qtbot, monkeypatch, tm
     monkeypatch.setattr(window, 'setMicaEffectEnabled', lambda _: None)
     window.stackedWidget.setAnimationEnabled(False)
     window.switchTo(settings)
-    settings.stackedWidget.setCurrentWidget(settings.ProgramGroup)
+    settings.showCategory("appearance")
     qtbot.wait(20)
     title_art = window._evey_title_decoration
     card_art = settings.themeCard.eveyDecoration
@@ -481,10 +513,13 @@ def test_evey_artwork_positions_preserve_controls(window, qtbot, monkeypatch, tm
                 assert window.titleBar.childAt(button.geometry().center()) is button
         assert card_art.geometry().contains(combo.geometry())
         assert settings.themeCard.childAt(combo.geometry().center()) is combo
-        assert nav_art.geometry().contains(nav_settings.geometry())
+        icon_rect = QRect(nav_settings.geometry())
+        icon_rect.setWidth(40)
+        assert nav_art.geometry().contains(icon_rect)
         assert nav_art.y() < nav_settings.y()
-        assert nav_settings.parentWidget().childAt(nav_settings.geometry().center()) is nav_settings
-        settings.ensureWidgetVisible(settings.themeCard, 0, 20)
+        hit = nav_settings.parentWidget().childAt(icon_rect.center())
+        assert hit is nav_settings or nav_settings.isAncestorOf(hit)
+        settings.pages["appearance"].ensureWidgetVisible(settings.themeCard, 0, 20)
         qtbot.wait(20)
         title_region = QRect(window.titleBar.mapTo(window, QPoint()), window.titleBar.size())
         card_region = QRect(settings.themeCard.mapTo(window, QPoint()), settings.themeCard.size())
@@ -500,7 +535,7 @@ def test_evey_artwork_positions_preserve_controls(window, qtbot, monkeypatch, tm
     combo.dropMenu.close()
 
     window.switchTo(window.homeInterface)
-    qtbot.mouseClick(nav_settings, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(nav_settings.itemWidget, Qt.MouseButton.LeftButton)
     assert window.stackedWidget.currentWidget() is settings
     if window.titleBar.maxBtn.isVisible():
         qtbot.mouseClick(window.titleBar.maxBtn, Qt.MouseButton.LeftButton)
@@ -518,56 +553,31 @@ def test_evey_artwork_positions_preserve_controls(window, qtbot, monkeypatch, tm
     assert nav_settings.icon().pixmap(32, 32).toImage() == original_nav_icon
 
 
-def test_custom_assets_survive_language_and_card_refresh(window, qtbot, monkeypatch):
-    from app import home_interface
+def test_custom_background_and_shortcut_survive_language_and_evernight(window, qtbot, monkeypatch, tmp_path):
+    custom = QPixmap(30, 30)
+    custom.fill(Qt.GlobalColor.blue)
+    path = str(tmp_path / "my-picture.png")
+    assert custom.save(path)
+    shortcuts = [{"id": "main", "name": "我的运行按钮", "icon": "FIF.PLAY"}]
+    cfg.config.update(overview_shortcuts=shortcuts, banner_path=path)
     monkeypatch.setattr(cfg, 'set_value', Mock(side_effect=lambda key, value: cfg.config.__setitem__(key, value)))
-    custom_banner = str(Path('assets/app/images/March7th.jpg').resolve())
-    custom_cards = [{
-        'icon': './assets/app/images/bg37.jpg', 'title': '我的运行卡片',
-        'action_type': 'single', 'task_id': 'main', 'menu_items': [],
-    }]
-    cfg.config['home_cards'] = deepcopy(custom_cards)
     page = window.homeInterface
-    page.refreshBackendTasks()
-    monkeypatch.setattr(home_interface.QFileDialog, 'getOpenFileName', lambda *a: (custom_banner, ''))
-    page.banner.menu.actions()[0].trigger()
-    custom_image = page.banner.banner_image
-    custom_icon = first_card(page).iconWidget.pixmap().toImage()
-    cfg.set_value.reset_mock()
-    setTheme(Theme.DARK)
+    page.model.refresh()
     click_logo(window, qtbot, 10)
     window._evey_animation.timeline.pause()
-    page.refreshBackendTasks()
-    assert first_card(page).iconWidget.pixmap().toImage() == custom_icon
-    assert page.banner.banner_image is custom_image
     switch_language(qtbot, window, 'en_US')
     combo = window.settingInterface.themeCard.comboBox
-    assert combo.currentData() == 'evernight'
-    assert combo.currentText() == 'Long Night'
-    assert window.settingInterface.themeCard.eveyDecoration.isHidden()
-    assert window.settingInterface.themeCard.height() == 70
-    assert window._evey_settings_decoration.isHidden()
-    assert page.banner.galleryLabel.text() == 'March7th Assistant'
-    assert first_card(page).iconWidget.pixmap().toImage() == custom_icon
-    qtbot.keyClick(window, Qt.Key.Key_Escape)  # skip the intro, then reveal together
-    assert window._evey_animation is None
-    assert not window.settingInterface.themeCard.eveyDecoration.isHidden()
-    assert window._evey_settings_decoration.isVisible()
-    assert qconfig.get(qconfig.themeColor).name() == EVERNIGHT_RED
-    window.stackedWidget.setAnimationEnabled(False)
-    window.switchTo(window.helpInterface)
-    qtbot.wait(20)
-    assert accent_color() in window.helpInterface.tutorialLabel.toHtml()
-    window.switchTo(page)
-    assert page.banner.galleryLabel.text() == 'Evernight Assistant'
-    assert first_card(page).titleLabel.text() == '我的运行卡片'
-    assert first_card(page).iconWidget.pixmap().toImage() == QPixmap(EVERNIGHT_AVATAR).toImage()
-    combo.setCurrentIndex(combo.findData('light'))
-    assert page.banner.banner_image is custom_image
-    assert first_card(page).iconWidget.pixmap().toImage() == custom_icon
-    assert cfg.config['home_cards'] == custom_cards
-    assert not any(call.args[0] in ('banner_path', 'home_cards') for call in cfg.set_value.call_args_list)
-
+    assert combo.currentText() == 'Long Night' and window._evey_settings_decoration.isHidden()
+    qtbot.keyClick(window, Qt.Key.Key_Escape)
+    assert window._evey_animation is None and window._evey_settings_decoration.isVisible()
+    for theme in ('evernight', 'light'):
+        combo.setCurrentIndex(combo.findData(theme))
+        assert page.greeting._mode() == theme
+        assert page.greeting._background.pixelColor(0, 0).blue() == 255
+        button, = page.shortcutsCard._buttons
+        assert button.text() == '我的运行按钮' and not button.icon().isNull()
+    assert cfg.config['overview_shortcuts'] == shortcuts
+    assert not any(c.args[0] in ('banner_path', 'overview_shortcuts') for c in cfg.set_value.call_args_list)
 
 
 def test_floating_sprite_is_transparent_moves_and_releases_itself(qtbot):
@@ -632,9 +642,9 @@ def test_floating_sprite_can_be_dismissed(qtbot, cancel):
 
 
 def test_evernight_artwork_is_loadable_and_transparent(qtbot):
-    assert not QPixmap(EVERNIGHT_BANNER).isNull()
-    dark = QPixmap(EVERNIGHT_AVATAR)
-    assert not dark.isNull() and dark.hasAlphaChannel()
+    from app.common.evernight_artwork import evernight_artwork
+    for sprite in evernight_artwork().values():
+        assert not sprite.isNull() and sprite.hasAlphaChannel()
     sprite = QPixmap(EVEY_ANIMATION)
     assert not sprite.isNull() and sprite.hasAlphaChannel()
     icon = QIcon(application_icon_path(True))
@@ -696,7 +706,7 @@ def test_logo_hit_target_covers_padding_without_maximizing(window, qtbot):
     title_position = window.titleBar.titleLabel.pos()
     state = window.windowState()
     for point in (QPoint(1, 1), QPoint(46, 1), QPoint(1, 46), QPoint(46, 46)):
-        assert not logo.rect().contains(target.mapTo(logo, point))
+        assert not logo.rect().contains(logo.mapFromGlobal(target.mapToGlobal(point)))
         assert window.titleBar.childAt(target.mapTo(window.titleBar, point)) is target
         qtbot.mouseClick(target, Qt.MouseButton.LeftButton, pos=point)
         qtbot.mouseDClick(target, Qt.MouseButton.LeftButton, pos=point)
@@ -704,43 +714,163 @@ def test_logo_hit_target_covers_padding_without_maximizing(window, qtbot):
         assert window.windowState() == state
     assert logo.geometry() == icon_geometry
     assert window.titleBar.titleLabel.pos() == title_position
-    assert window.homeInterface.banner.logoHint.isVisible()  # The padded area counts clicks too.
+    assert window.homeInterface.greeting.logoHint.isVisible()  # The padded area counts clicks too.
     assert not window._evernight.unlocked  # Eight completed clicks, not ten.
 
 
-def test_logo_warning_expires_and_requires_two_fresh_groups(window, qtbot):
+@pytest.mark.parametrize('animation_delay_ms', [0, 100])
+def test_logo_warning_expires_and_requires_two_fresh_groups(
+        window, qtbot, monkeypatch, animation_delay_ms):
+    play_animation = window._play_evey_animation
+
+    def play_paused_animation():
+        play_animation()
+        if window._evey_animation is not None:
+            window._evey_animation.timeline.pause()
+
+    # 模拟事件延迟，并暂停动画，避免它在断言前自然结束。
+    monkeypatch.setattr(window, '_play_evey_animation', lambda: QTimer.singleShot(
+        animation_delay_ms, window, play_paused_animation))
     now = [0.0]
     window._evernight = EvernightEasterEgg(clock=lambda: now[0])
     setTheme(Theme.DARK)
-    hint = window.homeInterface.banner.logoHint
+    hint = window.homeInterface.greeting.logoHint
     click_logo(window, qtbot, 5)
     assert hint.isVisible() and not window._evernight.unlocked
     assert isDarkTheme()
     assert hint.animation.duration() == 5000
     click_logo(window, qtbot, 4)
     now[0] = 5.001
+    assert window.homeInterface.greeting.mascot.pose() == Mascot.DIZZY
     hint.animation.setCurrentTime(5000)  # Advance the visual alongside the injected clock.
     qtbot.waitUntil(hint.isHidden, timeout=1000)
+    assert window.homeInterface.greeting.mascot.pose() != Mascot.DIZZY
     click_logo(window, qtbot, 5)
     assert hint.isVisible() and not window._evernight.unlocked
     assert window._evey_animation is None
     click_logo(window, qtbot, 5)
     assert window._evernight.unlocked and hint.isHidden()
-    assert window._evey_animation is not None
+    qtbot.waitUntil(lambda: window._evey_animation is not None, timeout=5000)
+    assert window._evey_animation.isVisible()
+
+
+def test_mascot_unlocks_after_ten_and_five_more_then_stays_quiet(window, qtbot, monkeypatch):
+    monkeypatch.setattr(cfg, 'set_value', Mock(side_effect=lambda key, value: cfg.config.__setitem__(key, value)))
+    monkeypatch.setattr(cfg, 'set_values', Mock(side_effect=cfg.config.update))
+    window.stackedWidget.setAnimationEnabled(False)
+    window.switchTo(window.homeInterface)
+    greeting = window.homeInterface.greeting
+    mascot, hint = greeting.mascot, greeting.logoHint
+    original_pose = mascot.pose()
+    assert greeting.themeButton.isHidden()
+    click_mascot(window, qtbot, 9)
+    assert hint.isHidden() and mascot.pose() == original_pose
+    click_mascot(window, qtbot)
+    assert hint.isVisible() and mascot.pose() == Mascot.DIZZY
+    assert hint.text() == '别戳啦！本姑娘头好晕( ꩜ ᯅ ꩜;)'
+    assert greeting.rect().contains(hint.geometry())
+    click_mascot(window, qtbot, 4)
+    assert not window._evernight.unlocked and window._evey_animation is None
+    cfg.set_values.assert_not_called()
+    click_mascot(window, qtbot)
+    assert window._evernight.unlocked and hint.isHidden()
+    cfg.set_values.assert_called_once_with({'ui_theme': 'evernight', 'evernight_unlocked': True})
+    combo = window.settingInterface.themeCard.comboBox
+    assert combo.currentData() == 'evernight'
+    animation = window._evey_animation
+    assert animation is not None
+    animation.timeline.setCurrentTime(animation.DURATION_MS // 2)
+    assert greeting._mode() == 'evernight' and greeting.themeButton.isVisible()
+
+    # 解锁以后再连点：小人照样弹，但不出提示、不换眼花，也不改用户选的主题。
+    combo.setCurrentIndex(combo.findData('light'))
+    assert window._evey_animation is None and greeting.themeButton.isHidden()
+    writes = cfg.set_value.call_count
+    click_mascot(window, qtbot, 15)
+    click_logo(window, qtbot, 10)
+    assert hint.isHidden() and mascot.pose() == original_pose
+    assert combo.currentData() == 'light' and not isDarkTheme()
+    assert cfg.set_value.call_count == writes
+
+
+def test_mascot_click_signal_counts_completed_left_clicks_even_without_motion(qtbot, monkeypatch):
+    from app.overview import greeting as greeting_module
+    monkeypatch.setattr(greeting_module, 'animations_enabled', lambda: False)
+    mascot = greeting_module.MascotWidget(overview=True)
+    qtbot.addWidget(mascot)
+    mascot.setPose(Mascot.FULL)
+    mascot.show()
+    clicks = []
+    mascot.clicked.connect(lambda: clicks.append(True))
+    qtbot.mouseClick(mascot, Qt.MouseButton.RightButton)
+    qtbot.mousePress(mascot, Qt.MouseButton.LeftButton)
+    outside = QPoint(-10, mascot.height() // 2)
+    qtbot.mouseMove(mascot, outside)
+    qtbot.mouseRelease(mascot, Qt.MouseButton.LeftButton, pos=outside)
+    assert clicks == []
+    qtbot.mouseClick(mascot, Qt.MouseButton.LeftButton)
+    qtbot.mouseClick(mascot, Qt.MouseButton.LeftButton)
+    assert len(clicks) == 2
+    assert mascot.animation.state() == mascot.animation.State.Stopped  # 关闭动画时不弹，但照样计数
+
+
+@pytest.mark.parametrize('window', [{'ui_theme': 'evernight', 'evernight_unlocked': True}], indirect=True)
+@pytest.mark.parametrize('system_dark', [False, True])
+def test_evernight_greeting_button_opens_the_theme_setting(window, qtbot, monkeypatch, system_dark):
+    from app.navigation import _CardHighlight
+    from app.tools import check_theme_change
+    monkeypatch.setattr(check_theme_change.darkdetect, 'isDark', lambda: system_dark)
+    monkeypatch.setattr(cfg, 'set_value', Mock(side_effect=lambda key, value: cfg.config.__setitem__(key, value)))
+    window.stackedWidget.setAnimationEnabled(False)
+    window.switchTo(window.homeInterface)
+    greeting = window.homeInterface.greeting
+    button = greeting.themeButton
+    assert greeting._mode() == 'evernight'
+    qtbot.waitUntil(button.isVisible)
+    assert button.text() == '界面主题'
+    art = greeting.mascot.imageRect().translated(greeting.mascot.pos())
+    assert button.geometry().right() < art.left()
+    assert abs(button.geometry().center().y() - greeting.pill.geometry().center().y()) <= 1
+    assert not button.geometry().intersects(greeting.titleLabel.geometry())
+    cfg.set_value.reset_mock()
+    qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+    settings = window.settingInterface
+    assert window.stackedWidget.currentWidget() is settings
+    card = settings.themeCard
+    target = getattr(card, 'card', card)
+    qtbot.waitUntil(lambda: target.findChild(_CardHighlight) is not None)
+    cfg.set_value.assert_called_once_with('evernight_theme_button_used', True)
+    window.switchTo(window.homeInterface)
+    assert greeting._mode() == 'evernight' and button.isHidden()  # 点过一次就不再出现
+    combo = card.comboBox
+    combo.setCurrentIndex(combo.findData('dark'))
+    assert greeting._mode() == 'dark' and button.isHidden()
+    combo.setCurrentIndex(combo.findData('evernight'))
+    assert greeting._mode() == 'evernight' and button.isHidden()
+
+
+@pytest.mark.parametrize('window', [{'ui_theme': 'evernight', 'evernight_unlocked': True,
+                                     'evernight_theme_button_used': True}], indirect=True)
+def test_used_theme_button_is_not_shown_after_restart(window, qtbot):
+    window.stackedWidget.setAnimationEnabled(False)
+    window.switchTo(window.homeInterface)
+    greeting = window.homeInterface.greeting
+    qtbot.waitUntil(lambda: greeting._mode() == 'evernight')
+    assert greeting.isVisible() and greeting.themeButton.isHidden()
 
 
 def test_logo_hint_rises_fades_and_restarts(qtbot):
-    from app.home_interface import FloatingLogoHint
+    from app.overview.greeting import LogoHint
     parent = QWidget()
     parent.resize(900, 320)
     qtbot.addWidget(parent)
     parent.show()
-    hint = FloatingLogoHint(parent)
+    hint = LogoHint(parent, lambda: None)
     hint.play()
     hint.animation.pause()
     start = hint.textRect()
     assert start.center().x() == pytest.approx(parent.width() / 2)
-    assert start.center().y() == pytest.approx(parent.height() * 0.82)
+    assert start.center().y() == pytest.approx(parent.height() * 0.80)
     first = parent.grab().toImage()
     # Adjacent frames move and repaint, including fractions of a logical pixel.
     hint.animation.setCurrentTime(16)
@@ -755,13 +885,13 @@ def test_logo_hint_rises_fades_and_restarts(qtbot):
     assert parent.grab().toImage() != first
     hint.animation.resume()
     hint.animation.setCurrentTime(5000)
-    assert hint.textRect().center().y() == pytest.approx(parent.width() * 0.10)
+    assert hint.textRect().center().y() == pytest.approx(parent.height() * 0.16)
     assert hint.isHidden()
     hint.play()
     assert hint.isVisible() and hint.textRect() == start
     parent.resize(1100, 400)
     assert hint.textRect().center().x() == pytest.approx(550)
-    assert hint.textRect().center().y() == pytest.approx(328)
+    assert hint.textRect().center().y() == pytest.approx(320)
     hint.dismiss()
     assert hint.isHidden()
     assert hint.animation.state() == hint.animation.State.Stopped
@@ -769,12 +899,14 @@ def test_logo_hint_rises_fades_and_restarts(qtbot):
 
 
 @pytest.mark.parametrize('active', [False, True])
-def test_application_icons_keep_white_tiles(qtbot, active):
-    image = QIcon(application_icon_path(active)).pixmap(256, 256).toImage()
+def test_application_icons_share_the_same_tile(qtbot, active):
+    icon = QIcon(application_icon_path(active))
+    assert icon.availableSizes() == QIcon(application_icon_path()).availableSizes()
+    image = icon.pixmap(256, 256).toImage()
     assert not image.isNull()
-    assert image.pixelColor(128, 16).alpha() >= 245
+    assert all(image.pixelColor(x, y).alpha() >= 245 for x, y in ((128, 8), (8, 128), (247, 128), (128, 247)))
     assert image.pixelColor(0, 0).alpha() == 0
-    assert image.pixelColor(128, 16).lightness() > 225
+    assert (image.pixelColor(128, 16).lightness() > 225) is not active
 
 
 
@@ -823,8 +955,7 @@ def test_shell_group_rebuilds_for_each_icon_and_restores_original_identity(qtbot
 
 
 def test_locked_session_does_not_decode_evernight_artwork(qtbot, monkeypatch, request):
-    from PIL import Image
-    from app.common import evernight_artwork as artwork, theme_assets
+    from app.common import evernight_artwork as artwork
     from app.components import evey_animation
 
     reads = []
@@ -832,28 +963,26 @@ def test_locked_session_does_not_decode_evernight_artwork(qtbot, monkeypatch, re
         def read(path, *args, **kwargs):
             if isinstance(path, (str, Path)):
                 normalized = Path(path).as_posix().lower()
-                if '/evernight/' in normalized or normalized.endswith('/dark/evernight.png'):
+                if '/evernight/' in normalized:
                     reads.append(Path(path).name)
             return reader(path, *args, **kwargs)
         return read
 
     artwork.evernight_artwork.cache_clear()
     try:
-        monkeypatch.setattr(Image, 'open', watched(Image.open))
         monkeypatch.setattr(artwork, 'QPixmap', watched(artwork.QPixmap))
         monkeypatch.setattr(artwork, 'QIcon', watched(artwork.QIcon))
-        monkeypatch.setattr(theme_assets, 'QPixmap', watched(theme_assets.QPixmap))
         monkeypatch.setattr(evey_animation, 'QPixmap', watched(evey_animation.QPixmap))
         window = request.getfixturevalue('window')  # install readers before constructing a real main window
         combo = window.settingInterface.themeCard.comboBox
         combo.setCurrentIndex(combo.findData('dark'))
         click_logo(window, qtbot, 5)
-        assert window.homeInterface.banner.logoHint.isVisible()
+        assert window.homeInterface.greeting.logoHint.isVisible()
         click_logo(window, qtbot, 4)
         assert reads == []
         assert artwork.evernight_artwork.cache_info().currsize == 0
         click_logo(window, qtbot)
-        expected = sorted(('banner.png', 'Evernight.png', 'icon.ico', 'evey-floating.png',
+        expected = sorted(('icon.ico', 'evey-floating.png',
                            'evey-decoration-folded.png', 'evey-decoration-upright.png', 'evey-decoration-wide.png'))
         assert sorted(reads) == expected
         intro = window._evey_animation
@@ -865,21 +994,21 @@ def test_locked_session_does_not_decode_evernight_artwork(qtbot, monkeypatch, re
         artwork.evernight_artwork.cache_clear()
 
 
-def test_unreadable_optional_banner_leaves_ordinary_app_usable(qtbot, monkeypatch, request, tmp_path):
+def test_unreadable_optional_icon_leaves_ordinary_app_usable(qtbot, monkeypatch, request, tmp_path):
     from app.common import evernight_artwork as artwork
 
     broken = tmp_path / 'broken.png'
     broken.write_bytes(b'not an image')
     artwork.evernight_artwork.cache_clear()
-    monkeypatch.setattr(artwork, 'EVERNIGHT_BANNER', str(broken))
+    monkeypatch.setattr(artwork, 'application_icon_path', lambda active: str(broken))
     window = request.getfixturevalue('window')
     combo = window.settingInterface.themeCard.comboBox
-    old = (window.windowTitle(), combo.currentData(), isDarkTheme(), window.homeInterface.banner.banner_image)
+    old = (window.windowTitle(), combo.currentData(), isDarkTheme(), window.homeInterface.greeting._mode())
     cfg.set_value.reset_mock()
     click_logo(window, qtbot, 10)
     assert not window._evernight.unlocked and not window._evernight.selected
     assert window._evey_animation is None and combo.findData('evernight') < 0
-    assert (window.windowTitle(), combo.currentData(), isDarkTheme(), window.homeInterface.banner.banner_image) == old
+    assert (window.windowTitle(), combo.currentData(), isDarkTheme(), window.homeInterface.greeting._mode()) == old
     cfg.set_value.assert_not_called()
     cfg.set_values.assert_not_called()
     assert artwork.evernight_artwork.cache_info().currsize == 0
@@ -888,17 +1017,16 @@ def test_unreadable_optional_banner_leaves_ordinary_app_usable(qtbot, monkeypatc
     cfg.set_value.assert_called_once_with('ui_theme', target)
 
 
-@pytest.mark.parametrize('missing', ['dark/Evernight.png', 'evernight/evey-decoration-folded.png', 'icon.ico'])
+@pytest.mark.parametrize('missing', ['evernight/evey-decoration-upright.png', 'evernight/evey-decoration-folded.png', 'icon.ico'])
 def test_incomplete_optional_asset_set_is_not_cached(qtbot, monkeypatch, tmp_path, missing):
     from PIL import Image
     from app.common import evernight_artwork as artwork
 
     monkeypatch.chdir(tmp_path)
     root = Path('assets/app/images')
-    (root / 'dark').mkdir(parents=True)
-    (root / 'evernight').mkdir()
+    (root / 'evernight').mkdir(parents=True)
     img = Image.new('RGB', (32, 32), '#ff91c1')
-    for name in ('dark/Evernight.png', 'evernight/banner.png', 'evernight/evey-decoration-folded.png',
+    for name in ('evernight/evey-decoration-folded.png',
                  'evernight/evey-decoration-upright.png', 'evernight/evey-decoration-wide.png'):
         img.save(root / name)
     monkeypatch.setattr(artwork, 'application_icon_path', lambda active: str(root / 'icon.ico'))
@@ -919,26 +1047,39 @@ def test_missing_intro_still_completes_a_valid_theme(qtbot, monkeypatch, window,
     assert window.windowTitle() == 'Evernight Assistant'
 
 
-def test_logo_hint_all_languages_keep_motion_and_update_cached_glyphs(qtbot):
-    from PySide6.QtGui import QPainterPath
-    from app.home_interface import FloatingLogoHint
-    from module.localization import get_current_language, load_language
-
-    translations = {
+HINT_TRANSLATIONS = {
+    'logo': {
         'zh_CN': '别晃啦！本姑娘头好晕( ꩜ ᯅ ꩜;)',
         'zh_TW': '別晃啦！本姑娘頭好暈( ꩜ ᯅ ꩜;)',
         'en_US': "Stop shaking me! I'm getting dizzy! ( ꩜ ᯅ ꩜;)",
         'ja_JP': 'もう揺らさないでよ！目が回っちゃう～ ( ꩜ ᯅ ꩜;)',
         'ko_KR': '그만 흔들어! 나 어지럽단 말이야! ( ꩜ ᯅ ꩜;)',
-    }
+    },
+    'mascot': {
+        'zh_CN': '别戳啦！本姑娘头好晕( ꩜ ᯅ ꩜;)',
+        'zh_TW': '別戳啦！本姑娘頭好暈( ꩜ ᯅ ꩜;)',
+        'en_US': "Stop poking me! I'm getting dizzy! ( ꩜ ᯅ ꩜;)",
+        'ja_JP': 'もうつつかないでよ！目が回っちゃう～ ( ꩜ ᯅ ꩜;)',
+        'ko_KR': '그만 찔러! 나 어지럽단 말이야! ( ꩜ ᯅ ꩜;)',
+    },
+}
+
+
+@pytest.mark.parametrize('source', ['logo', 'mascot'])
+def test_logo_hint_all_languages_keep_motion_and_update_cached_glyphs(qtbot, source):
+    from PySide6.QtGui import QPainterPath
+    from app.overview.greeting import LogoHint
+    from module.localization import get_current_language, load_language
+
+    translations = HINT_TRANSLATIONS[source]
     original = get_current_language()
     parent = QWidget()
     parent.resize(900, 320)
     qtbot.addWidget(parent)
     parent.show()
-    hint = FloatingLogoHint(parent)
+    hint = LogoHint(parent, lambda: None)
     try:
-        hint.play()
+        hint.play(source)
         hint.animation.pause()
         hint.animation.setCurrentTime(1150)
         for language, expected in translations.items():
@@ -958,40 +1099,38 @@ def test_logo_hint_all_languages_keep_motion_and_update_cached_glyphs(qtbot):
 
 def test_mid_warning_application_language_switch_retains_click_deadline(window, qtbot):
     click_logo(window, qtbot, 5)
-    hint = window.homeInterface.banner.logoHint
+    hint = window.homeInterface.greeting.logoHint
     hint.animation.pause()
     hint.animation.setCurrentTime(1000)
-    deadline = window._evernight._warning_until
+    deadline = window._evernight._sequences['logo'].warning_until
     switch_language(qtbot, window, 'en_US')
     assert hint.text().startswith('Stop shaking me!')
     assert hint.isVisible() and hint.animation.currentTime() == 1000
-    assert window._evernight._warning_until == deadline
+    assert window._evernight._sequences['logo'].warning_until == deadline
 
 
-@pytest.mark.parametrize('background', ['white', 'dark', 'busy'])
-def test_logo_hint_paints_visible_outline_and_shadow_on_different_banners(qtbot, tmp_path, background):
-    from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
-    from app.home_interface import FloatingLogoHint
+@pytest.mark.parametrize('background', ['light', 'dark', 'evernight'])
+def test_logo_hint_stays_legible_on_greeting_backgrounds(qtbot, tmp_path, background):
+    from PySide6.QtGui import QImage, QPainterPath
+    from app.overview.greeting import GreetingCard
     from module.localization import get_current_language, load_language
+    from module.overview.samples import sample_snapshot
     import numpy as np
 
-    class Surface(QWidget):
-        def paintEvent(self, event):
-            painter = QPainter(self)
-            painter.fillRect(self.rect(), QColor('#ffffff' if background == 'white' else '#191824'))
-            if background == 'busy':
-                for x in range(0, self.width(), 8):
-                    painter.fillRect(x, 0, 4, self.height(), QColor('#ffe5ea' if x % 16 else '#ff91c1'))
-
     original = get_current_language()
-    parent = Surface()
+    previous_theme = qconfig.get(qconfig.themeMode)
+    setTheme(Theme.LIGHT if background == 'light' else Theme.DARK, save=False)
+    parent = GreetingCard()
     qtbot.addWidget(parent)
-    parent.resize(720, 160)
+    parent.resize(960, 216)
+    parent.render(sample_snapshot("running").greeting, evernight=background == 'evernight')
     parent.show()
     try:
         load_language('en_US')  # known glyph coverage on all CI runners
-        hint = FloatingLogoHint(parent)
-        hint.play()
+        original_pose = parent.mascot.pose()
+        parent.playLogoHint()
+        assert parent.mascot.pose() == Mascot.DIZZY
+        hint = parent.logoHint
         hint.animation.pause()
         hint.animation.setCurrentTime(0)
 
@@ -1009,5 +1148,11 @@ def test_logo_hint_paints_visible_outline_and_shadow_on_different_banners(qtbot,
         _, no_shadow = render()
         delta = abs(full.astype('int16') - no_shadow.astype('int16')).max(axis=2)
         assert (delta > 2).sum() > 50
+        parent.dismissLogoHint()
+        assert parent.mascot.pose() == original_pose and hint.isHidden()
+        parent.playLogoHint()
+        hint.animation.setCurrentTime(hint.animation.duration())
+        assert parent.mascot.pose() == original_pose and hint.isHidden()
     finally:
+        setTheme(previous_theme, save=False)
         load_language(original)

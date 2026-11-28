@@ -209,6 +209,12 @@ class TestHttpEndToEnd:
 class TestMain:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch, tmp_path):
+        from utils import data_migration, paths
+
+        monkeypatch.setenv("M7A_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setenv(paths.SESSION_ENV, "")
+        monkeypatch.setattr(paths, "_layout", None)
+        monkeypatch.setattr(data_migration, "result", {})
         monkeypatch.setattr(ms, "setup_logging", lambda: None)
         cwd = os.getcwd()
         monkeypatch.delenv("M7A_MCP_TOKEN", raising=False)

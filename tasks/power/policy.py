@@ -1,4 +1,4 @@
-"""Windows 与触屏副本共用的计划和结算规则。"""
+"""Windows 与触屏副本共用的计划、支援和结算规则。"""
 import re
 import unicodedata
 
@@ -6,16 +6,8 @@ from module.localization import get_raw_instance_names
 from module.logger import log
 
 
-GOLDEN_CALYX = "拟造花萼（金）"
-CRIMSON_CALYX = "拟造花萼（赤）"
-STAGNANT_SHADOW = "凝滞虚影"
-CAVERN = "侵蚀隧洞"
-ECHO = "历战余响"
-ORNAMENT = "饰品提取"
-INSTANCE_LIMITS = {
-    GOLDEN_CALYX: (10, 24), CRIMSON_CALYX: (10, 24), STAGNANT_SHADOW: (30, 8),
-    CAVERN: (40, 6), ECHO: (30, 3), ORNAMENT: (40, 6),
-}
+from module.instance_limits import CAVERN, CRIMSON_CALYX, ECHO, GOLDEN_CALYX, INSTANCE_LIMITS, ORNAMENT, STAGNANT_SHADOW
+
 ENTRY_TIMEOUT = 90
 BATTLE_TIMEOUT = 30 * 60
 DEFEAT_RETRIES = 2
@@ -30,6 +22,10 @@ class PowerError(RuntimeError):
 
 class InstanceUnavailable(PowerError):
     """已确认指定副本无法进入。"""
+
+
+class InstanceTeamUnavailable(PowerError):
+    """切队后没有可确认的出战编队，本项尚未开打。"""
 
 
 class BattleDefeat(PowerError):
@@ -50,6 +46,37 @@ class SupportDemand:
     def won(self, borrowed):
         if borrowed:
             self.pending = False
+
+
+class SupportNameSearch:
+    """记录一次支援查找中读到的好友名字。"""
+
+    def __init__(self):
+        self._mismatches = set()
+        self._matched = False
+
+    def find_owner(self, auto, character_name, owner, crop):
+        if match := auto.find_element(owner, "text", crop=crop, include=True):
+            self._matched = True
+            return match
+
+        # 保留本次查找读到的原文，方便用户按日志填写。
+        readings = tuple(text for _, (text, _) in auto.ocr_result if text)
+        mismatch = character_name, owner, readings
+        if mismatch in self._mismatches:
+            return None
+        self._mismatches.add(mismatch)
+        names = "、".join(f"「{text}」" for text in readings)
+        result = f"小助手读到的是{names}" if names else "小助手没读出这一位的名字"
+        log.info(f"找到支援角色「{character_name}」，你填的好友名字是「{owner}」，{result}。")
+        return None
+
+    def warn_if_unmatched(self):
+        if self._mismatches and not self._matched:
+            log.warning(
+                "本次没找到名字对得上的好友。请对照上面的日志和游戏里的好友名字。"
+                "如果确认小助手读错了，可以把小助手「支援列表」里填的好友名字改成日志里读到的写法，再试一次。"
+            )
 
 
 def normalize(text):
@@ -99,6 +126,10 @@ def batch_limit(config, instance_type):
     return value
 
 
+def remaining_plan(config):
+    return config.remaining_power_plan() if hasattr(type(config), "remaining_power_plan") else config.power_plan
+
+
 def run_plan(config, plan, run_instance):
     """按当前计划逐项执行。生成器确认一批便回写，再继续运行。"""
     if not isinstance(plan, list):
@@ -107,7 +138,9 @@ def run_plan(config, plan, run_instance):
 
     names = get_raw_instance_names()
     remaining = list(plan)
+    base = getattr(config, "power_plan", plan)
     complete = True
+    skipped = None
     for index, item in enumerate(plan):
         if not isinstance(item, (list, tuple)) or len(item) != 3:
             log.warning(f"体力计划第 {index + 1} 项格式无效，已保留")
@@ -122,16 +155,28 @@ def run_plan(config, plan, run_instance):
             continue
 
         log.info(f"体力计划 [{index + 1}/{len(plan)}] {instance_type} · {name}，剩余 {count} 次")
-        for completed in run_instance(instance_type, name, count):
-            if not 0 < completed <= count:
-                raise PowerError(f"确认的结算次数 {completed} 超出计划剩余次数 {count}")
-            count -= completed
-            if not config.power_plan_keep:
-                remaining[index] = [instance_type, name, count] if count else None
-                config.set_value("power_plan", [entry for entry in remaining if entry is not None])
+        try:
+            for completed in run_instance(instance_type, name, count):
+                if not 0 < completed <= count:
+                    raise PowerError(f"确认的结算次数 {completed} 超出计划剩余次数 {count}")
+                count -= completed
+                if not config.power_plan_keep:
+                    remaining[index] = [instance_type, name, count] if count else None
+                    left = [entry for entry in remaining if entry is not None]
+                    if hasattr(type(config), "consume_power_plan"):
+                        config.consume_power_plan(left, base=base)
+                    else:
+                        config.set_value("power_plan", left)
+        except InstanceTeamUnavailable as error:
+            log.warning(error)
+            skipped = skipped or error
+            continue
         if count:
             log.info(f"资源不足，保留当前计划的 {count} 次及后续计划")
-            return False
+            complete = False
+            break
+    if skipped is not None:
+        raise skipped
     if complete:
         log.info("体力计划已完成")
     return complete

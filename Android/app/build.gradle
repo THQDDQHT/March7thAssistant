@@ -94,14 +94,38 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
 }
 
+def compiledLocales = layout.buildDirectory.dir('generated/locales')
+def compileLocalization = tasks.register('compileLocalization', Exec) {
+    workingDir repo
+    inputs.files(fileTree(repo) {
+        include 'assets/locales/*/LC_MESSAGES/march7th.po', 'tools/i18n/*.py'
+        include 'module/localization/*.py', 'utils/console.py', 'pyproject.toml', 'uv.lock'
+    })
+    outputs.dir(compiledLocales)
+    commandLine 'uv', 'run', '--locked', '--isolated', '--only-group', 'i18n',
+        '--python', hostPython.getOrElse('3.14'), 'python', '-m', 'tools.i18n', 'compile',
+        '--output-dir', compiledLocales.get().asFile.absolutePath
+}
+
 def stage = tasks.register('stageProjectAssets', Zip) {
+    dependsOn compileLocalization
     archiveFileName = 'project.zip'
     destinationDirectory = generatedAssets
     reproducibleFileOrder = true
     preserveFileTimestamps = false
+    from(compiledLocales) {
+        into 'assets/locales'
+        include '*/LC_MESSAGES/march7th.mo'
+    }
     from(repo) {
         include 'LICENSE', 'README.md'
         include 'module/config/__init__.py', 'module/config/config.py', 'module/config/platform.py'
+        include 'module/connection_values.py', 'module/accounts/__init__.py', 'module/accounts/errors.py'
+        include 'module/accounts/messages.py', 'module/accounts/reasons.py'
+        include 'module/channel_catalog.py', 'module/channel_tutorials.py'
+        include 'module/instance_limits.py'
+        include 'module/overview/__init__.py', 'module/overview/plan.py'
+        include 'module/overview/readings.py', 'module/overview/types.py'
         include 'module/game/__init__.py', 'module/game/adb*.py', 'module/game/base.py'
         include 'module/automation/*.py'
         exclude 'module/automation/cdp_input.py', 'module/automation/launcher_automation.py', 'module/automation/local_input.py'
@@ -110,15 +134,18 @@ def stage = tasks.register('stageProjectAssets', Zip) {
         include 'utils/color.py', 'utils/console.py', 'utils/dpi.py', 'utils/image_utils.py'
         include 'utils/pause.py', 'utils/singleton.py', 'utils/logger/*.py', 'utils/game_options.py', 'utils/wait.py'
         include 'utils/date.py'
+        include 'utils/paths.py', 'utils/data_files.py', 'utils/runs.py'
         include 'tasks/base/base.py', 'tasks/base/list_drag.py', 'tasks/base/team.py', 'tasks/base/task_steps.py'
         include 'tasks/daily/__init__.py', 'tasks/daily/tasks.py', 'tasks/daily/training.py', 'tasks/touch/*.py'
+        include 'tasks/daily/buildtarget.py', 'tasks/daily/redemption.py'
         include 'tasks/power/instance.py', 'tasks/power/character.py', 'tasks/power/relicset.py'
-        include 'tasks/power/battle.py', 'tasks/power/policy.py', 'tasks/power/readout.py', 'tasks/power/supplement.py'
+        include 'tasks/power/battle.py', 'tasks/power/policy.py', 'tasks/power/readout.py', 'tasks/power/supplement.py', 'tasks/power/team.py'
         include 'tasks/reward/menu_alert.py', 'tasks/reward/receipt.py', 'tasks/reward/sms.py'
         include 'assets/config/config.example.yaml', 'assets/config/version.txt'
         include 'assets/config/ocr_replacements.json', 'assets/config/task_mappings.json'
+        include 'assets/config/instance_drops.json', 'assets/config/redemption_codes.json'
         include 'assets/config/instance_names.json', 'assets/config/character_names.json'
-        include 'assets/locales/**/march7th.mo', 'assets/touch_720/**', 'assets/images/share/character/*.png'
+        include 'assets/touch_720/**', 'assets/images/share/character/*.png'
         include 'assets/images/share/menu/mail.png', 'assets/images/purefiction/battle_speed.png'
         include 'assets/images/share/power/space_anchor/*.png'
     }

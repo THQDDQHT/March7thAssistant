@@ -298,7 +298,8 @@ def parse_args(argv=None):
 def setup_logging() -> None:
     """日志写到 logs/mcp_agent/server.log（pythonw 没有控制台，stdout/stderr 可能是 None）；token 和 key 从不打印。"""
     handlers = []
-    log_dir = os.path.join(ROOT, "logs", "mcp_agent")
+    from utils import paths
+    log_dir = os.path.join(paths.logs_dir(), "mcp_agent")
     try:
         os.makedirs(log_dir, exist_ok=True)
         handlers.append(RotatingFileHandler(os.path.join(log_dir, "server.log"), maxBytes=1024 * 1024, backupCount=3,
@@ -313,32 +314,31 @@ def setup_logging() -> None:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
+def startup_error(message: str, code: int) -> int:
+    setup_logging()
+    logging.getLogger("m7a.mcp").error(message)
+    if sys.stderr is not None:
+        sys.stderr.write(message + "\n")
+    return code
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
-    os.chdir(ROOT)  # M7A 的相对路径（assets、logs、config.yaml）都以仓库根目录为准
+    os.chdir(ROOT)  # 资源路径以安装目录为准
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)
     if args.offline_image:
         os.environ["MARCH7TH_CONFIG_READONLY"] = "1"  # 离线测试不允许写 config.yaml
     # server 里由 Codex 看图决策，screen.change_to 等失败时直接返回错误，不再嵌套第一期的 DeepSeek 接管
     os.environ[ENV_TAKEOVER_DISABLE] = "1"
-    setup_logging()
-    log = logging.getLogger("m7a.mcp")
-
     if args.no_auth and args.host != DEFAULT_HOST:
-        log.error("--no-auth 只允许和 --host %s 搭配", DEFAULT_HOST)
-        sys.stderr.write(f"--no-auth 只允许和 --host {DEFAULT_HOST} 搭配\n") if sys.stderr else None
-        return 2
+        return startup_error(f"--no-auth 只允许和 --host {DEFAULT_HOST} 搭配", 2)
     token = None
     if not args.no_auth:
         token = read_user_env(ENV_TOKEN)
         if not token:
             message = f"没有设置环境变量 {ENV_TOKEN}，拒绝启动。本机开发可以加 --no-auth（仅限 {DEFAULT_HOST}）。"
-            log.error(message)
-            sys.stderr.write(message + "\n") if sys.stderr else None
-            return 2
-        if len(token) < MIN_TOKEN_LENGTH:
-            log.warning("%s 太短（少于 %d 个字符），建议换成随机长串", ENV_TOKEN, MIN_TOKEN_LENGTH)
+            return startup_error(message, 2)
     if not os.environ.get(ENV_API_KEY, "").strip():
         key = read_user_env(ENV_API_KEY)
         if key:
@@ -349,9 +349,15 @@ def main(argv=None) -> int:
         import mcp  # noqa: F401
     except ImportError as e:
         message = f"缺少依赖（{e}）。请用：uv run --with \"mcp>=1.20,<2\" python -m module.llm_agent.mcp_server"
-        log.error(message)
-        sys.stderr.write(message + "\n") if sys.stderr else None
-        return 3
+        return startup_error(message, 3)
+
+    # 先确定并固定本次会话的数据目录，再打开日志文件和账号记录。
+    from utils.data_migration import initialize
+    initialize()
+    setup_logging()
+    log = logging.getLogger("m7a.mcp")
+    if token and len(token) < MIN_TOKEN_LENGTH:
+        log.warning("%s 太短（少于 %d 个字符），建议换成随机长串", ENV_TOKEN, MIN_TOKEN_LENGTH)
 
     from module.llm_agent.mcp_tools import McpTools
     tools = McpTools(offline_image=args.offline_image)

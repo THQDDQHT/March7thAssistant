@@ -5,8 +5,12 @@ import json
 import threading
 from collections import deque
 from functools import cached_property
+
+import numpy as np
+
 from utils.color import green
 from utils.singleton import SingletonMeta
+from utils.image_utils import ImageUtils
 from utils.logger.logger import Logger
 from typing import Optional
 from module.automation import auto
@@ -14,7 +18,9 @@ from module.game.adb_transport import AdbError
 from module.automation.background_input import GameWindowLost, InputInterrupted
 from module.config import cfg
 from module.config.platform import ProfileAssetNotFoundError, TouchProfileInputError, get_control_backend, get_ui_profile
-from module.localization import tr
+from module.localization import get_raw_instance_names, tr
+from module.ocr import ocr
+from utils.pause import pause_ctl
 
 
 class Screen(metaclass=SingletonMeta):
@@ -53,7 +59,13 @@ class Screen(metaclass=SingletonMeta):
             with open(config_path, 'r', encoding='utf-8') as file:
                 configs = json.load(file)
             return {
-                config["id"]: {"name": config["name"], "image_path": config["image_path"], "actions": config["actions"]}
+                config["id"]: {
+                    "name": config["name"],
+                    "image_path": config["image_path"],
+                    "image_crop": config.get("image_crop"),
+                    "actions": config["actions"],
+                    "text_fallback": config.get("text_fallback"),
+                }
                 for config in configs
             }
         except FileNotFoundError as e:
@@ -183,8 +195,8 @@ class Screen(metaclass=SingletonMeta):
             if found_event.is_set():
                 return None
             try:
-                result = self._find_image(
-                    screen['image_path'],
+                result = self._find_screen_image(
+                    screen,
                     "image_threshold",
                     self.SCREEN_MATCH_THRESHOLD,
                     take_screenshot=False,
@@ -202,8 +214,8 @@ class Screen(metaclass=SingletonMeta):
                 self.logger.debug(f"识别界面出错：{e}")
             return None
 
-        if self.current_screen is not None and self._find_image(
-            screen_map[self.current_screen]['image_path'],
+        if self.current_screen is not None and self._find_screen_image(
+            screen_map[self.current_screen],
             "image_threshold",
             self.SCREEN_MATCH_THRESHOLD,
         ):
@@ -224,7 +236,8 @@ class Screen(metaclass=SingletonMeta):
                         if future.result() is not None:
                             break
                 finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
+                    # 后续导航会替换 auto.screenshot；等待已开始的识别结束，避免它们读到下一步的局部截图。
+                    executor.shutdown(wait=True, cancel_futures=True)
             else:
                 for name, screen in screen_map.items():
                     find_screen(name, screen)
@@ -234,6 +247,12 @@ class Screen(metaclass=SingletonMeta):
             if self.current_screen:
                 return True
 
+            # 图像匹配可能并发执行，OCR 回退统一在当前线程读取这一帧。
+            for screen_name, definition in screen_map.items():
+                if self._matches_text_fallback(definition):
+                    self.current_screen = screen_name
+                    return True
+
             if autotry:
                 if i + 1 == cfg.get_value("llm_takeover_after_retries", 3) and self._try_llm_takeover("get_current_screen"):
                     return True
@@ -242,7 +261,10 @@ class Screen(metaclass=SingletonMeta):
                 self.logger.debug("未识别出任何界面，请确保游戏画面干净")
                 break
 
-        self.logger.error("当前界面：未知")
+        if get_control_backend(cfg) == "adb":
+            self.logger.debug("当前界面：未知")
+        else:
+            self.logger.error("当前界面：未知")
         return False
 
     def find_shortest_path(self, start, end):
@@ -326,12 +348,75 @@ class Screen(metaclass=SingletonMeta):
         :param take_screenshot: 是否重新截图。
         :return: 如果当前界面是目标界面，则返回True；否则返回False。
         """
-        if self._find_image(self.screen_map[target_screen]['image_path'], "image", self.SCREEN_MATCH_THRESHOLD,
-                            take_screenshot=take_screenshot):
-            # 如果找到了目标界面的图像，则更新当前界面状态为目标界面
+        definition = self.screen_map[target_screen]
+        if take_screenshot and definition.get("text_fallback"):
+            auto.take_screenshot()
+            take_screenshot = False
+        if (self._find_screen_image(definition, "image", self.SCREEN_MATCH_THRESHOLD,
+                             take_screenshot=take_screenshot)
+                or self._matches_text_fallback(definition)):
             self.current_screen = target_screen
             return True
         return False
+
+    def _find_screen_image(self, definition, find_type, threshold=None, *, take_screenshot=True):
+        region = definition.get("image_crop")
+        if region is None:
+            return self._find_image(definition["image_path"], find_type, threshold,
+                                    take_screenshot=take_screenshot)
+
+        # 导航栏里的选中态只在导航栏核对，避免命中行动摘要内容区的同形图标。
+        # 对当前完整帧作局部副本，不改变并发识别和后续操作共用的截图。
+        if take_screenshot:
+            auto.take_screenshot()
+        frame = auto.screenshot
+        if frame is None or frame.size != get_ui_profile(cfg).resolution:
+            return None
+        path = get_ui_profile(cfg).resolve_image_path(definition["image_path"])
+        template = ImageUtils.read_image(path)
+        if template is None:
+            raise ProfileAssetNotFoundError(tr("触屏素材文件不存在：{path}").format(path=path))
+        pixels = np.asarray(frame.crop(tuple(region)).convert("RGB"))[:, :, ::-1].copy()
+        score, _ = ImageUtils.scale_and_match_template(pixels, template)
+        self.logger.debug(f"目标图片：{path} 导航栏相似度：{score:.2f} 匹配阈值：{threshold}")
+        if threshold is None or score >= threshold:
+            return score if find_type == "image_threshold" else True
+        return None
+
+    def _matches_text_fallback(self, definition):
+        regions = definition.get("text_fallback")
+        if not regions:
+            return False
+        frame = auto.screenshot
+        if frame is None or frame.size != get_ui_profile(cfg).resolution:
+            return False
+
+        try:
+            for region in regions:
+                pixels = np.asarray(frame.crop(tuple(region["crop"])))
+                lines = ocr.recognize_multi_lines(pixels) or ()
+                pause_ctl.check_stop()
+                if "instance_types" in region:
+                    # 与副本入口使用同一份名称目录；赤萼页面显示花蕾名，其他类型显示副本名。
+                    catalog = get_raw_instance_names()
+                    targets = tuple(
+                        name.replace("2", "")
+                        for kind in region["instance_types"]
+                        for name in (catalog[kind].values() if kind == "拟造花萼（赤）" else catalog[kind])
+                        if name not in ("无", "跳过")
+                    )
+                else:
+                    targets = (region["text"],)
+                texts = ("".join(text.split()) for _, (text, _) in lines)
+                if not any(target in text if region.get("include") else text == target
+                           for text in texts for target in targets):
+                    return False
+        except Exception as error:
+            self.logger.debug(f"识别{definition['name']}的界面文字失败：{error}")
+            return False
+
+        self.logger.debug(f"已通过界面文字识别：{definition['name']}")
+        return True
 
     def _find_image(self, image_path, find_type, threshold=None, **kwargs):
         """

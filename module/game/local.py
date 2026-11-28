@@ -54,7 +54,7 @@ class LocalGameController(GameControllerBase):
 
         game_path = Path(self.game_path).resolve()
         if not game_path.is_file():
-            raise FileNotFoundError(tr("请在“设置”→“游戏连接”中配置正确的游戏路径"))
+            raise FileNotFoundError(tr("请在「设置 → 运行方式 → 游戏路径」中选择正确的游戏文件"))
         directory = Path(self._config.genshin_starRail_fps_unlocker_path).resolve()
         unlocker = directory / "unlocker.exe"
         if not unlocker.is_file():
@@ -62,7 +62,7 @@ class LocalGameController(GameControllerBase):
 
         registry_path = registry_path_for_game(str(game_path))
         if registry_path is None:
-            raise RuntimeError(tr("请在“设置”→“游戏连接”中配置正确的游戏路径"))
+            raise RuntimeError(tr("请在「设置 → 运行方式 → 游戏路径」中选择正确的游戏文件"))
         original = read_registry_value(winreg.HKEY_CURRENT_USER, registry_path, resolution_value_name)
         if parse_game_resolution(original) is None:
             raise RuntimeError(tr("未找到原始游戏分辨率，请先在游戏内保存分辨率设置"))
@@ -103,7 +103,7 @@ class LocalGameController(GameControllerBase):
                                  original, winreg.REG_BINARY)
 
     def start_game_process(self) -> bool:
-        """启动游戏。直启标记为 True，复用窗口标记为 False，渠道启动的归属待确认。"""
+        """启动游戏。直启标记为 True，复用游戏标记为 False，渠道启动的归属待确认。"""
         self.launched_new_process = None
         # 包括图形界面的“启动游戏”：先恢复已退出任务的备份，不给手动启动降画质。
         if self.logger is not None:
@@ -113,9 +113,10 @@ class LocalGameController(GameControllerBase):
             self.log_info("游戏已运行，复用现有游戏窗口")
             return True
 
+        from utils.windows_session import process_session_id
+
         if in_desktop_twin():
             from utils.desktop_twin import check_game_config
-            from utils.windows_session import process_session_id
             check_game_config(self._config, process_session_id())
 
         if not os.path.exists(self.game_path):
@@ -128,6 +129,13 @@ class LocalGameController(GameControllerBase):
         if self.launch_method != "direct":
             self.log_error(f"未知的游戏启动方式：{self.launch_method}")
             return False
+
+        from module.automation.windows_input import WindowsInputApi
+
+        if WindowsInputApi().process_running(self.process_name, session_id=process_session_id()):
+            self.launched_new_process = False
+            self.log_info("游戏进程已在运行，等待游戏窗口就绪")
+            return True
 
         game_folder = self.game_path.rpartition('\\')[0]
         if not os.system(f'cmd /C start "" /D "{game_folder}" "{self.game_path}"'):

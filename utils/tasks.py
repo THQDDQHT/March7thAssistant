@@ -63,7 +63,7 @@ def task_is_supported(task_id, config=None):
     if task_id in HOST_TASKS:
         return True
     if backend == "adb":
-        return task_id in TOUCH_ROUTINE_TASKS
+        return task_id in TOUCH_ROUTINE_TASKS or task_id == "redemption"
     if get_ui_profile(config).name == "touch_720":
         if backend == "cloud":
             return task_id == "mobileui_update"
@@ -95,7 +95,7 @@ TASK_NAMES = AVAILABLE_TASKS
 # 支持「暂停/继续」的内置任务白名单。
 # 仅针对内置任务 ID；workflow（用户自定义流程）经 workflow 启动路径单独启用
 # （运行于 main.py 进程内、走同一套动作卡点），外部/自定义程序与更新、
-# 启动器、原生界面类子任务不支持暂停。判定逻辑见 LogInterface._resolvePauseSupport。
+# 启动器、原生界面类子任务不支持暂停。判定逻辑见 RunController._resolvePauseSupport。
 PAUSABLE_TASKS = frozenset({
     "main",
     "routine",

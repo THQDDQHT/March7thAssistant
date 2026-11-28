@@ -16,9 +16,11 @@ import os
 import shutil
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from module.llm_agent.observe import ROOT
+from utils import paths
 
 CHARACTER_DIR = os.path.join(ROOT, "assets", "images", "share", "character")
 CHARACTER_NAMES_PATH = os.path.join(ROOT, "assets", "config", "character_names.json")
@@ -333,12 +335,19 @@ def assign_preserving(container, key, value):
         container[key] = value
 
 
+def installation_layout(root):
+    active = paths.layout()
+    if active.install == Path(root).absolute():
+        return active
+    return paths.select(root, os.getenv("M7A_DATA_DIR"))
+
+
 def make_config_copy(root: str, work_dir: str):
     """离线模式：把真实 config.yaml 复制到 work_dir，再用一个独立的 Config 对象管理这份副本。"""
     from module.config.config import Config
     os.makedirs(work_dir, exist_ok=True)
-    target = os.path.join(work_dir, "config.yaml")
-    source = os.path.join(root, "config.yaml")
+    target = os.path.join(work_dir, paths.CONFIG)
+    source = installation_layout(root).path(paths.CONFIG)
     if os.path.exists(source):
         shutil.copyfile(source, target)
     elif os.path.exists(target):

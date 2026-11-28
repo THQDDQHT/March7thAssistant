@@ -38,6 +38,7 @@ from module.llm_agent.errors import reraise_passthrough
 from module.llm_agent.guard import ALLOW, Guard, Verdict
 from module.llm_agent.observe import GRID_CELL_RE, ROOT, Observation, cell_rect, observe, observe_image
 from module.llm_agent.search import DeepSeekSearch, SearchError, format_results, slice_content
+from utils import paths
 
 # ---------------------------------------------------------------- 常量 ----
 
@@ -75,8 +76,6 @@ LOG_TAIL_CHARS = 3500
 FETCH_CACHE_SIZE = 5
 FETCH_CACHE_TTL = 600
 
-RECORD_BASE = os.path.join("logs", "mcp_agent")
-OFFLINE_RECORD_BASE = os.path.join(RECORD_BASE, "offline")
 SCREENS_PATH = os.path.join(ROOT, "assets", "config", "screens.json")
 
 # run_m7a_task 不允许运行的任务：这些会替换程序文件、下载更新，不是模型该碰的
@@ -783,6 +782,7 @@ class McpTools:
         self._character_ids = character_ids or mcp_config.list_character_ids
         self._character_names = character_names or mcp_config.load_character_names
 
+        record_dir = mcp_config.installation_layout(root).path(paths.LOGS) / "mcp_agent"
         if self.offline:
             self._offline_auto = auto if auto is not None else OfflineAuto()
             self._auto = self._offline_auto
@@ -790,15 +790,15 @@ class McpTools:
             self._game = game if game is not None else OfflineGame()
             self._observer = observer if observer is not None else OfflineObserver(offline_image)
             self._executor = executor or McpExecutor(auto=self._offline_auto, sleep=sleep)
-            base = record_base or OFFLINE_RECORD_BASE
+            base = record_base or record_dir / "offline"
         else:
             self._auto = auto
             self._screen = screen
             self._game = game
             self._observer = observer
             self._executor = executor
-            base = record_base or RECORD_BASE
-        self.recorder = ToolRecorder(base if os.path.isabs(base) else os.path.join(root, base))
+            base = record_base or record_dir
+        self.recorder = ToolRecorder(os.path.join(root, base))
         self.tracker = AccountTracker(self.recorder.base_dir)
         self._account_files_lock = threading.Lock()
         self._todo_lists: dict = {}

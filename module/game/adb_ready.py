@@ -90,7 +90,7 @@ def wait_for_game(controller, timeout, *, recover=None, recover_without_frame=No
     next_recovery = 0.0
     while time.monotonic() < deadline:
         pause_ctl.checkpoint()
-        frame = controller.capture_frame(fresh=monthly_card.seen)
+        frame = controller.capture_frame(fresh=monthly_card.seen, health_deadline=deadline)
         pause_ctl.check_stop()
         if time.monotonic() >= deadline:
             break
