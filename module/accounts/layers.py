@@ -15,7 +15,7 @@ _EXTRA = {
     Scope.STATE: "weekly_relic_cleanup_timestamp already_used_codes",
     Scope.PLAN: (
         "calyx_golden_preference fuel_ticket_batch_enable daily_tasks "
-        "divergent_team_type currencywars_remembrance_trailblazer_name"
+        "divergent_team_type currencywars_remembrance_trailblazer_name full_run_order"
     ),
     Scope.SECRET: "telemetry_secret",
     Scope.GLOBAL: (
@@ -27,8 +27,8 @@ _EXTRA = {
         "browser_debug_port browser_mirror_urls hotkey_toggle_autoplot_enable genshin_starRail_fps_unlocker_path "
         "scheduled_run_enable autoplot_phone_detect_enable window_x adb_service_jar autoplot_enable "
         "window_height auto_update browser_dump_cookies_enable log_retention_days autoplot_hero_chronicle_enable "
-        "window_width evernight_unlocked evernight_theme_button_used scheduled_on_conflict game_title_name fight_path "
-        "game_process_name universe_path "
+        "window_width window_sidebar_width evernight_unlocked evernight_theme_button_used scheduled_on_conflict game_title_name fight_path "
+        "game_process_name universe_path unknowable_debug "
         "llm_takeover_enable llm_takeover_base_url llm_takeover_model llm_takeover_after_retries "
         "llm_takeover_max_steps llm_takeover_max_per_run llm_takeover_extra_danger_words"
     ),
@@ -102,7 +102,7 @@ def set_enabled(store, config, enabled, *, logged_uid=None):
             or configured_backend(config) != "local"
             or os.getenv("MARCH7TH_DESKTOP_TWIN")
         ):
-            raise ValueError("多账号需要 Windows 本地客户端和至少一个账号")
+            raise ValueError("多账号需要在 Windows 主桌面使用「本地客户端」运行方式，并至少添加一个账号")
         uid = str(logged_uid) if str(logged_uid) in ids else (ids[0] if enabled else index["current"])
         if uid:
             path = store.path(uid, "state.yaml")

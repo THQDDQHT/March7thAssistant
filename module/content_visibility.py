@@ -4,6 +4,7 @@ import sys
 
 from module.connection_values import configured_backend, configured_profile
 from module.content_pages import PAGE_BY_ID
+from module.game_clients import find_game_client
 from tasks.weekly.currency_wars_strategy import STRATEGY_NAMES
 from utils.desktop_twin import in_desktop_twin
 
@@ -13,6 +14,9 @@ BUILD_TARGET_SETTINGS = {
     "build_target_use_user_instance_when_only_erosion_and_ornament",
 }
 TOUCH_HIDDEN = {"daily_memory_one_enable", "daily_memory_one_team", "reward_achievement_enable"}
+# 浏览器云游戏和安卓设备上的云·星穹铁道 App 共用的设置；移动数据只有安卓设备会遇到。
+CLOUD_APP_SETTINGS = {"cloud_game_use_paid_time", "cloud_game_max_queue_time", "cloud_game_use_mobile_data"}
+ADB_ONLY_CLOUD_SETTINGS = {"cloud_game_use_mobile_data"}
 
 
 @dataclass(frozen=True)
@@ -23,6 +27,8 @@ class Visibility:
     invalid: bool
     known_strategy: bool
     twin: bool
+    collection: bool = False  # 不可知域选了庸众集：分形档案的设置不生效
+    adb_cloud: bool = False  # 安卓设备选了云·星穹铁道 App
 
     @classmethod
     def read(cls, config, platform=None):
@@ -33,8 +39,11 @@ class Visibility:
             backend = "local" if windows else "cloud"
         invalid_profile = profile not in ("pc_1080", "touch_720")
         touch = backend == "adb" if invalid_profile else profile == "touch_720"
+        client = find_game_client(config.get_value("adb_game_client"))
         return cls(backend, touch, windows, invalid_backend or invalid_profile,
-                   config.get_value("currencywars_strategy") in tuple(STRATEGY_NAMES), in_desktop_twin())
+                   config.get_value("currencywars_strategy") in tuple(STRATEGY_NAMES), in_desktop_twin(),
+                   config.get_value("unknowable_mode") == "庸众集",
+                   backend == "adb" and client is not None and client.available and client.cloud)
 
     def page(self, page):
         if page == "accounts":
@@ -46,6 +55,10 @@ class Visibility:
             return False
         if self.twin and item.id == "script_path":
             return False
+        if item.page == "run_mode" and item.section == "cloud" and self.backend != "cloud":
+            return self.adb_cloud and item.id in CLOUD_APP_SETTINGS
+        if item.page == "run_mode" and item.section == "cloud":
+            return item.id not in ADB_ONLY_CLOUD_SETTINGS
         if item.page == "run_mode" and item.section != "header":
             return item.section == self.backend and (item.section != "local" or self.windows)
         if item.id in {"update_via_launcher", "launcher_path", "launcher_title_name", "update_game_timeout",
@@ -60,8 +73,10 @@ class Visibility:
         if self.touch and item.id == "reward_redemption_code_enable" and self.backend != "adb":
             return False
         if item.id in {"currencywarsStrategyCard", "currencywars_strategy", "currencywars_investment_priority",
-                       "currencywars_unfinished_match"}:
+                       "currencywars_unfinished_match", "currencywars_inmatch_guide"}:
             return not self.known_strategy if item.role == "header" else self.known_strategy
+        if item.page == "unknowable" and item.section == "fractal":
+            return not self.collection
         return True
 
     def tool(self, key):

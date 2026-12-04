@@ -23,6 +23,41 @@ def editable(window, monkeypatch):
     return window
 
 
+def test_long_card_titles_and_sliders_give_way_on_narrow_pages(window):
+    """窄窗口下卡片标题和页面副标题放不下时省略（全文在提示里）；滑块平时 268 宽，页面窄时最窄缩到 140。"""
+    window.stackedWidget.setAnimationEnabled(False)
+    window.taskInterface.showTask("assets")
+    title = window.taskInterface.pages["assets"].host.emberSpecialPassEnableCard.titleLabel
+    assert title.property("m7aElide") and title.minimumWidth() == 1
+    assert window.taskInterface.subtitleLabel.property("m7aElide")
+    assert window.navigate("special:unknowable")
+    slider = window.specialInterface.pages["unknowable"].host.unknowableDifficultyCard.slider
+    assert slider.minimumWidth() == 140 and slider.sizeHint().width() >= 268
+
+
+def test_task_headers_switch_by_page_width_in_english(window, qtbot):
+    """英文的标题、状态和进度行比中文长。页头按页面视口的宽度换排版，宽版需要的宽度也要算上进度行，
+    否则按钮放在右边放不下时，滚动区会把页面撑出视口，右边被裁掉。"""
+    window.stackedWidget.setAnimationEnabled(False)
+    window.resize(1100, 760)
+    switch_language(qtbot, window, "en_US")
+    try:
+        window.openPage("taskInterface")
+        tasks = window.taskInterface
+        for task_id in list(tasks.pages):
+            tasks.showTask(task_id)
+            QApplication.processEvents()
+            page = tasks.pages[task_id]
+            header, room = page.header, page.viewport().width() - 12
+            assert header._narrow or room >= header._wideWidth(), task_id
+            header.fitWidth(10000)
+            assert not header._narrow and header.minimumSizeHint().width() <= header._wideWidth(), task_id
+            header.fitWidth(room)
+            assert header._narrow == (room < header._wideWidth()), task_id
+    finally:
+        switch_language(qtbot, window, "zh_CN")
+
+
 def test_search_shortcut_sidebar_keyboard_filters_and_empty_state(window, qtbot):
     window.stackedWidget.setAnimationEnabled(False)
     QApplication.setActiveWindow(window)
@@ -149,6 +184,24 @@ def test_pages_keep_theme_language_and_task_state(window, editable, qtbot):
     assert window.accountsInterface.titleLabel.text() == localization.tr("账号")
     for group, label in (("tool", "Tools"), ("page", "Pages")):
         assert window._search_popup.pills[group]._text.startswith(label)
+
+
+def test_task_list_and_header_refresh_repeat_status(window, monkeypatch):
+    from module.overview.samples import sample_snapshot
+
+    tasks = window.taskInterface
+    assert window.navigate("task:power")
+    row = tasks.listPanel.rows["power"]
+    pill = tasks.pages["power"].header.statusPill
+    for scenario, label, repeat in (("completed", "今日已完成", True), ("running", "进行中", False)):
+        monkeypatch.setattr(window.homeInterface.model, "snapshot", sample_snapshot(scenario))
+        tasks.refresh()
+        assert row.statusLabel.fullText().startswith((label + " ↻" if repeat else label) + " · ")
+        assert pill.text() == label
+        assert pill.width() == pill.widthForText(label, repeat=repeat)
+        assert pill._kind == ("success" if repeat else "accent")
+        assert pill.toolTip() == ("今日已完成，将再次执行" if repeat else "")
+        assert pill.accessibleName() == (pill.toolTip() or label)
 
 
 def test_task_switch_reward_strategy_and_default_control(editable, qtbot):

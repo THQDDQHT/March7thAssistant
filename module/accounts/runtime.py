@@ -20,7 +20,8 @@ IGNORED = HOST_TASKS | {
     "universe_gui",
     "fight_gui",
 }
-TAKEOVER = {"currencywarstemp", "divergenttemp", "workflow"}
+# 接管已在运行的游戏、不负责启动和切号的任务：只认当前登录的账号，与所选账号不符就拒绝。
+TAKEOVER = {"currencywarstemp", "divergenttemp", "unknowabletemp", "workflow", "kitchen"}
 # 在游戏登录框里换号后，注册表里的 UID 要等进入游戏才变成新账号。
 IN_GAME_VERIFY_SECONDS = 60.0
 _worker = None
@@ -62,7 +63,7 @@ ROTATABLE = frozenset(
 def require_supported(config, index):
     if not supported(config, index):
         raise AccountError(
-            "account_unsupported", "按账号运行需要在 Windows 主桌面使用本地客户端并启用多账号", 2
+            "account_unsupported", "按账号运行需要在 Windows 主桌面使用「本地客户端」运行方式，并在图形界面的账号页添加账号、打开「多账号轮流运行」", 2
         )
 
 

@@ -28,7 +28,8 @@ def startup(monkeypatch):
     monkeypatch.setattr(game, "WindowsInputApi", windows)
     monkeypatch.setattr(game, "process_session_id", lambda: 1)
     monkeypatch.setattr(game, "auto", SimpleNamespace(input_handler=SimpleNamespace(is_background=False),
-                                                      press_mouse=Mock(), find_element=Mock(return_value=None)))
+                                                      press_mouse=Mock(), take_screenshot=Mock(),
+                                                      find_element=Mock(return_value=None)))
     monkeypatch.setattr(game, "wait_until", Mock(return_value=True))
     monkeypatch.setattr(game.time, "sleep", Mock())
     monkeypatch.setattr(game, "begin_temporary_graphics", Mock())
@@ -57,10 +58,12 @@ def test_pc_local_start_uses_profile_resolution(startup, already_running):
 
     if already_running:
         controller.change_resolution.assert_not_called()
-        controller.check_resolution.assert_called_once_with(*resolution)
+        controller.check_resolution.assert_called_once_with(*resolution, auto_resize=True)
     else:
         controller.change_resolution.assert_called_once_with(*resolution)
-        assert controller.check_resolution.call_args_list == [call(*resolution), call(*resolution)]
+        assert controller.check_resolution.call_args_list == [
+            call(*resolution, auto_resize=True), call(*resolution, auto_resize=True),
+        ]
 
 
 def test_start_recognizes_task_screen_before_generic_navigation(startup, monkeypatch):
@@ -577,10 +580,16 @@ def test_adb_start_keeps_waiting_after_a_transient_recovery_probe(startup, monke
 
     game, _, cfg = startup
     cfg.control_backend = "adb"
-    adb = Mock(capture_frame=Mock(side_effect=[("loading",), ("main",)]))
+    adb = Mock(capture_frame=Mock(side_effect=[("loading", (0, 0, 1280, 720), 1),
+                                              ("main", (0, 0, 1280, 720), 1)]))
     monkeypatch.setattr(game, "get_game_controller", Mock(return_value=adb))
     monkeypatch.setattr(adb_ready, "_load_template", lambda name: None)
-    monkeypatch.setattr(adb_ready, "_match", lambda frame, name, template: (1, 1) if frame == name else None)
+    monkeypatch.setattr(adb_ready, "_match", lambda *args: None)
+    startup_auto = SimpleNamespace()
+    startup_screen = SimpleNamespace(check_screen=lambda *args, **kwargs: False, current_screen="main",
+                                     get_current_screen=lambda **kwargs: startup_auto.screenshot == "main")
+    monkeypatch.setattr(adb_ready, "auto", startup_auto)
+    monkeypatch.setattr(adb_ready, "screen", startup_screen)
     game.auto.find_element.side_effect = game.AdbError(code, "测试截图失败")
 
     if code == "disconnected":
@@ -693,6 +702,7 @@ def test_force_stop_restores_before_os_exit():
 def test_stop_releases_game_resources_before_success_pause(monkeypatch, backend):
     import tasks.game as game
     events = Mock()
+    events.controller.cloud_session_active.return_value = False
     monkeypatch.setattr(game, "cfg", SimpleNamespace(after_finish="None", play_audio=False, control_backend=backend))
     monkeypatch.setattr(game, "get_game_controller", Mock(return_value=events.controller))
     monkeypatch.setattr(game, "ocr", Mock())
@@ -701,7 +711,7 @@ def test_stop_releases_game_resources_before_success_pause(monkeypatch, backend)
     monkeypatch.setattr(game, "task_power_request", events.power)
     with pytest.raises(SystemExit):
         game.stop()
-    device_cleanup = ["controller.close"] if backend == "adb" else []
+    device_cleanup = ["controller.cloud_session_active", "controller.finish_run"] if backend == "adb" else []
     assert [call[0] for call in events.mock_calls] == [*device_cleanup, "restore", "power.release", "pause"]
     events.restore.assert_called_once_with(final=True)
 

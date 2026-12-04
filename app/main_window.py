@@ -7,11 +7,13 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QGraphicsEffec
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from .components.evey_decoration import EveyControlDecoration, EveyTitleDecoration
+from .components.window_sidebar import COMPACT_WIDTH, EXPANDED_WIDTH, WindowSidebar
 from .common.accent import MARCH7TH_PINK, EVERNIGHT_RED, set_accent_color
 
 from qfluentwidgets import NavigationItemPosition, FluentWindow, SplashScreen, isDarkTheme, setThemeColor, themeColor, qconfig
 from qfluentwidgets import FluentIcon as FIF
-from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PrimaryPushButton, SystemTrayMenu, ToolTipFilter, ToolTipPosition
+from qfluentwidgets import InfoBarIcon, InfoBarPosition, PrimaryPushButton, SystemTrayMenu, ToolTipFilter, ToolTipPosition
+from app.components.notice_bar import InfoBar
 from app.tools.game_starter import GameStartStatus, GameLaunchThread
 
 from .overview_interface import OverviewInterface
@@ -22,6 +24,7 @@ from .tools_interface import ToolsInterface
 from .workflow_interface import WorkflowInterface
 from .setting_interface import SettingInterface
 from .task_interface import TaskInterface
+from .special_interface import SpecialInterface
 from .accounts_interface import AccountsInterface
 from .pages.nav_search import NavigationSearchBox
 from .content.run_controller import RunController
@@ -36,6 +39,7 @@ from .components.evey_animation import EveyAnimation
 
 from .card.messagebox_custom import MessageBoxSupport
 from .tools.check_update import checkUpdate
+from .tools.network_check import NetworkCheckThread
 from .tools.check_theme_change import checkThemeChange, applyTheme
 from .tools.announcement import checkAnnouncement
 from .tools.disclaimer import disclaimer
@@ -51,6 +55,9 @@ from tasks.tool import stop_plot
 import base64
 import os
 import sys
+
+if sys.platform == 'win32':
+    from .components.windows_resize import handle_resize_message
 
 
 def fit_menu_width(menu):
@@ -240,6 +247,7 @@ class MainWindow(FluentWindow):
     TASK_EXIT_DELAY_MS = 5000
     # 这些页面启动时先放占位页，取用时才真正构造（见 _lazy_interface）。
     taskInterface = _lazy_interface('taskInterface')
+    specialInterface = _lazy_interface('specialInterface')
     settingInterface = _lazy_interface('settingInterface')
     warpInterface = _lazy_interface('warpInterface')
     toolsInterface = _lazy_interface('toolsInterface')
@@ -266,6 +274,7 @@ class MainWindow(FluentWindow):
         self._config_reload_timer = QTimer(self)
         self._config_reload_timer.setSingleShot(True)
         self._config_reload_timer.timeout.connect(self._on_config_file_changed)
+        self._quitting = False
         self._startup_checks_timer = QTimer(self)
         self._startup_checks_timer.setSingleShot(True)
         self._startup_checks_timer.timeout.connect(self._runStartupChecks)
@@ -339,9 +348,12 @@ class MainWindow(FluentWindow):
         推迟一拍不影响用户看到界面，提示出现也只是晚了一瞬。用可取消的定时器，
         首次配置向导打开期间要取消，避免向导还没结束就弹出更新提示。
         """
-        self._startup_checks_timer.start(delay)
+        if not self._quitting:
+            self._startup_checks_timer.start(delay)
 
     def _runStartupChecks(self):
+        if self._quitting:
+            return
         try:
             checkUpdate(self, flag=True)
             checkAnnouncement(self)
@@ -392,24 +404,34 @@ class MainWindow(FluentWindow):
         # self.setWindowFlags(Qt.WindowCloseButtonHint)
         # self.setWindowFlags(Qt.WindowMinimizeButtonHint | Qt.WindowCloseButtonHint)
 
-        # 设置最小尺寸：侧栏常驻展开后，这是所有设置卡和任务卡都能完整显示的最小宽度。
-        # 屏幕比它还窄时（如 1080p 屏幕 150% 缩放）以屏幕为准，卡片说明会省略显示，按钮不会溢出。
-        available = QApplication.primaryScreen().availableGeometry()
+        window_memory = cfg.get_value('window_memory', 'size')
+        saved_x = cfg.get_value('window_x', None)
+        saved_y = cfg.get_value('window_y', None)
+        screen = QApplication.primaryScreen()
+        restore_position = (window_memory in ('position', 'size_and_position')
+                            and saved_x is not None and saved_y is not None)
+        if restore_position:
+            screen = QApplication.screenAt(QPoint(int(saved_x), int(saved_y))) or screen
+        available = screen.availableGeometry()
         min_width = min(MIN_WINDOW_WIDTH, available.width())
         min_height = min(MIN_WINDOW_HEIGHT, available.height())
-        self.setMinimumWidth(min_width)
-        self.setMinimumHeight(min_height)
 
-        window_memory = cfg.get_value('window_memory', 'size')
-        # 从配置文件读取窗口尺寸，确保不低于最小值
+        # 侧栏的开合是独立偏好。旧版的中间宽度归到最近的一档。
+        saved_rail = cfg.get_value('window_sidebar_width', EXPANDED_WIDTH)
+        if isinstance(saved_rail, bool) or not isinstance(saved_rail, int):
+            saved_rail = EXPANDED_WIDTH
+        saved_rail = max(COMPACT_WIDTH, min(EXPANDED_WIDTH, saved_rail))
+        rail_width = COMPACT_WIDTH if saved_rail < (COMPACT_WIDTH + EXPANDED_WIDTH) // 2 else EXPANDED_WIDTH
+        minimum_page_width = min_width - EXPANDED_WIDTH
+        window_width, window_height = minimum_page_width + rail_width, min_height
         if window_memory in ('size', 'size_and_position'):
-            saved_width = cfg.get_value('window_width', min_width)
+            saved_page = cfg.get_value('window_width', minimum_page_width + saved_rail) - saved_rail
             saved_height = cfg.get_value('window_height', DEFAULT_WINDOW_HEIGHT)
-            window_width = max(saved_width, min_width)
+            window_width = min(available.width(), max(minimum_page_width, saved_page) + rail_width)
             window_height = max(saved_height, min_height)
-            self.resize(window_width, window_height)
-        else:
-            self.resize(min_width, min_height)
+        self._initial_sidebar_width = rail_width
+        self.setMinimumSize(minimum_page_width + rail_width, min_height)
+        self.resize(window_width, window_height)
 
         # 标题栏从窗口最左边开始，给图标留出和侧栏一致的左边距。
         self.titleBar.hBoxLayout.setContentsMargins(14, 0, 0, 0)
@@ -428,23 +450,14 @@ class MainWindow(FluentWindow):
         self.splashScreen.titleBar.maxBtn.setHidden(True)
         self.splashScreen.raise_()
 
-        primary_screen = QApplication.primaryScreen().availableGeometry()
-        w, h = primary_screen.width(), primary_screen.height()
-
-        saved_x = cfg.get_value('window_x', None)
-        saved_y = cfg.get_value('window_y', None)
-
-        if window_memory in ('position', 'size_and_position') and saved_x is not None and saved_y is not None:
-            # 尝试找到保存位置所在的屏幕，找不到则回退到主屏幕
-            target_screen = QApplication.screenAt(QPoint(int(saved_x), int(saved_y)))
-            screen = target_screen.availableGeometry() if target_screen else primary_screen
-            max_x = max(screen.left(), screen.right() - self.width())
-            max_y = max(screen.top(), screen.bottom() - self.height())
-            restored_x = max(screen.left(), min(int(saved_x), max_x))
-            restored_y = max(screen.top(), min(int(saved_y), max_y))
+        if restore_position:
+            max_x = max(available.left(), available.right() - self.width() + 1)
+            max_y = max(available.top(), available.bottom() - self.height() + 1)
+            restored_x = max(available.left(), min(int(saved_x), max_x))
+            restored_y = max(available.top(), min(int(saved_y), max_y))
             self.move(restored_x, restored_y)
         else:
-            self.move(w // 2 - self.width() // 2, h // 2 - self.height() // 2)
+            self.move(available.center() - self.rect().center())
 
         # 记录期望的窗口几何（尺寸与位置）
         target_geometry = self.geometry()
@@ -588,7 +601,7 @@ class MainWindow(FluentWindow):
         self._apply_ui_theme(selected)
         return True
 
-    def _on_theme_changed(self):
+    def _on_theme_changed(self, palette_theme=None):
         selected = self._evernight.selected
         if not selected and self._evey_animation is not None:
             self._evey_animation.close()  # closed 回调按当前主题统一刷新。
@@ -599,14 +612,19 @@ class MainWindow(FluentWindow):
                        or self._evey_animation.timeline.currentValue() >= 0.5))
         if active != self._evernight_active:
             self._evernight_active = active
-            set_accent_color(EVERNIGHT_RED if active else MARCH7TH_PINK)
+            # Fluent 的 setTheme 在发出 themeChanged 后会统一刷新样式；只换强调色时才需自行刷新。
+            set_accent_color(EVERNIGHT_RED if active else MARCH7TH_PINK, refresh_styles=palette_theme is None)
             self.setWindowTitle(self._assistant_name())
             self._refreshDesktopTwinIndicators()
             set_application_icon(self, application_icon_path(active), self._assistant_name())
         self._evey_title_decoration.setActive(active)
         self.settingInterface.themeCard.setEvernightMode(active)
         self._evey_settings_decoration.setActive(active)
+        self.sidebar.retranslateUi()
         self.homeInterface.setEvernightMode(active, animate=self._evey_animation is not None)
+        if self._evernight.unlocked:
+            # 解锁就收起提示文字，三月七保持眩晕直到长夜月接替她或用户取消切换。
+            self.homeInterface.dismissLogoHint(keep_dizzy=selected and not active)
         self._refreshWindowTitleBar()
         # 先让深色三月七界面重绘，再播放首次替换动画。
         if selected and not self._evernight.animation_played:
@@ -625,9 +643,9 @@ class MainWindow(FluentWindow):
             return
         if result != 'unlocked':
             return
-        self.homeInterface.dismissLogoHint()
         if not self.set_ui_theme('evernight', unlock_evernight=True):
             self._evernight.unlocked = False
+            self.homeInterface.dismissLogoHint()
             return
         self.settingInterface.themeCard.showEvernightOption()
 
@@ -678,6 +696,7 @@ class MainWindow(FluentWindow):
         # 而启动后只会显示总览。
         self._page_builders = {
             'taskInterface': lambda: TaskInterface(self),
+            'specialInterface': lambda: SpecialInterface(self),
             'settingInterface': lambda: SettingInterface(self),
             'warpInterface': lambda: WarpInterface(self),
             'toolsInterface': lambda: ToolsInterface(self),
@@ -713,7 +732,7 @@ class MainWindow(FluentWindow):
         self._page_slots[name] = slot
         self.navigationInterface.addItem(
             routeKey=name, icon=icon, text=text,
-            onClick=lambda: self.openPage(name), position=position,
+            onClick=lambda: self.openPage(name), position=position, tooltip=text,
         )
 
     def builtPage(self, name):
@@ -732,7 +751,7 @@ class MainWindow(FluentWindow):
         # 构造成功后才摘除构建器：构造失败时下次访问仍会重试，不会把页面变成死键。
         self._page_builders.pop(name, None)
         page.setProperty('isStackedTransparent', False)
-        if self._desktop_twin_hosting and name in ('taskInterface', 'settingInterface',
+        if self._desktop_twin_hosting and name in ('taskInterface', 'specialInterface', 'settingInterface',
                                                     'workflowInterface', 'warpInterface'):
             # 桌面分身接管期间新建的页面同样要禁用，否则会出现可操作窗口期。
             page.setDisabled(True)
@@ -799,9 +818,9 @@ class MainWindow(FluentWindow):
         navigation = self.navigationInterface
         self._speedUpNavigationIndicator(navigation)
         navigation.setReturnButtonVisible(False)
-        # 侧栏常驻展开：只看图标很难分辨页面。标题栏占满窗口宽度，侧栏从标题栏下方开始。
+        # 标题栏占满窗口宽度，侧栏从标题栏下方开始。
         navigation.setMenuButtonVisible(False)
-        navigation.setExpandWidth(240)
+        navigation.setExpandWidth(EXPANDED_WIDTH)
         navigation.panel.vBoxLayout.insertSpacing(0, 42)
         from .accounts.nav_card import AccountNavCard
         self.accountNavCard = AccountNavCard(self)
@@ -812,16 +831,16 @@ class MainWindow(FluentWindow):
         navigation.addWidget('searchBox', self.searchBox, self.openSearch, NavigationItemPosition.TOP)
         self.addSubInterface(self.homeInterface, FIF.HOME, tr('总览'))
         self._addLazySubInterface('taskInterface', FIF.CHECKBOX, tr('任务'), NavigationItemPosition.TOP)
+        self._addLazySubInterface('specialInterface', FIF.FLAG, tr('专项任务'), NavigationItemPosition.TOP)
         self.addSubInterface(self.logInterface, FIF.COMMAND_PROMPT, tr('运行'))
         self._addLazySubInterface('warpInterface', FIF.SHARE, tr('抽卡记录'), NavigationItemPosition.TOP)
         self._addLazySubInterface('toolsInterface', FIF.DEVELOPER_TOOLS, tr('工具箱'), NavigationItemPosition.TOP)
         self._addLazySubInterface('workflowInterface', FIF.CODE, tr('流程编排'), NavigationItemPosition.TOP)
-        navigation.addSeparator()
         self._addLazySubInterface('helpInterface', FIF.BOOK_SHELF, tr('帮助'), NavigationItemPosition.TOP)
         # self.addSubInterface(self.changelogInterface, FIF.UPDATE, '更新日志')
 
         navigation.addItem('startGameButton', FIF.PLAY, tr('启动游戏'), self.startGame, selectable=False,
-                           position=NavigationItemPosition.BOTTOM)
+                           position=NavigationItemPosition.BOTTOM, tooltip=tr('启动游戏'))
 
         # self.navigationInterface.addWidget(
         #     'refreshButton',
@@ -837,7 +856,7 @@ class MainWindow(FluentWindow):
                 sponsor_image_path(self._evernight_active, isDarkTheme()),
                 self
             ).exec(),
-            selectable=False, position=NavigationItemPosition.BOTTOM
+            selectable=False, position=NavigationItemPosition.BOTTOM, tooltip=tr('赞赏')
         )
         self.stackedWidget.addWidget(self.accountsInterface)
         self._refreshAccountNavigation()
@@ -849,7 +868,8 @@ class MainWindow(FluentWindow):
             'evey-decoration-upright.png', (-4, -9, 4, 3))
         self._searchShortcut = QShortcut(QKeySequence('Ctrl+K'), self)
         self._searchShortcut.activated.connect(self.openSearch)
-        navigation.setCollapsible(False)
+        self.sidebar = WindowSidebar(self, self._initial_sidebar_width)
+        self.sidebar.settled.connect(self._saveWindowState)
 
         self.splashScreen.finish()
 
@@ -919,10 +939,20 @@ class MainWindow(FluentWindow):
         return navigate(self, link)
 
     def resizeEvent(self, e):
+        if hasattr(self, 'sidebar'):
+            self.sidebar.resizeFromLeft(e.size().width())
         super().resizeEvent(e)
-        # 侧栏常驻展开，标题栏从窗口最左边开始（FluentWindow 默认给收起按钮让出 46 像素）。
+        # 标题栏从窗口最左边开始。
         self.titleBar.move(0, 0)
         self.titleBar.resize(self.width(), self.titleBar.height())
+        if hasattr(self, 'sidebar'):
+            self.sidebar.positionButton()
+
+    if sys.platform == 'win32':
+        def nativeEvent(self, eventType, message):
+            if eventType == b'windows_generic_MSG' and handle_resize_message(self, message):
+                return True, 0
+            return super().nativeEvent(eventType, message)
 
     def openSetup(self, *, automatic=False):
         if reason := self.setupModel.blocked_reason():
@@ -1090,6 +1120,12 @@ class MainWindow(FluentWindow):
         except Exception as exc:
             # 切账号后重建任务页失败不应该让绑定流程整体失败。
             log.warning(f'切换账号后刷新任务页失败：{type(exc).__name__}: {exc}')
+        special = self.builtPage('specialInterface')
+        if special is not None:
+            try:
+                special.rebuild(account_changed=True)
+            except Exception as exc:
+                log.warning(f'切换账号后刷新专项任务页失败：{type(exc).__name__}: {exc}')
         self.searchIndex.invalidate()
         self.homeInterface.model.request_refresh()
 
@@ -1159,7 +1195,7 @@ class MainWindow(FluentWindow):
         self.accountNavCard.setDisabled(active)
         for page in (self.homeInterface, self.builtPage('taskInterface'), self.builtPage('settingInterface'),
                      self.builtPage('workflowInterface'), self.builtPage('warpInterface'),
-                     self.accountsInterface):
+                     self.builtPage('specialInterface'), self.accountsInterface):
             if page is not None:
                 page.setDisabled(active)
         self.logInterface.setDesktopTwinHosting(active)
@@ -1277,18 +1313,25 @@ class MainWindow(FluentWindow):
         # 抽卡记录页的页头固定，统计和明细各自滚动、保留位置。
         self.warpInterface.retranslateUi()
         labels = {
-            'homeInterface': tr('总览'), 'taskInterface': tr('任务'), 'helpInterface': tr('帮助'),
+            'homeInterface': tr('总览'), 'taskInterface': tr('任务'), 'specialInterface': tr('专项任务'),
+            'helpInterface': tr('帮助'),
             'warpInterface': tr('抽卡记录'), 'toolsInterface': tr('工具箱'),
-            'workflowInterface': tr('流程编排'), 'logInterface': tr('运行'), 'accountsInterface': tr('账号'),
+            'workflowInterface': tr('流程编排'), 'logInterface': tr('运行'),
             'settingInterface': tr('设置'), 'startGameButton': tr('启动游戏'), 'avatar': tr('赞赏'),
         }
         for route, text in labels.items():
-            self.navigationInterface.widget(route).setText(text)
+            item = self.navigationInterface.widget(route)
+            item.setText(text)
+            item.setToolTip(text)
+        self.sidebar.retranslateUi()
         self.searchBox.setText(tr('搜索功能、设置、帮助'))
         self.searchBox.setToolTip(tr('搜索（Ctrl+K）'))
         if self._search_popup is not None:
             self._search_popup.retranslateUi()
         self.taskInterface.rebuild()
+        special = self.builtPage('specialInterface')
+        if special is not None:
+            special.rebuild()
         self.accountsInterface.retranslateUi()
         for action, text in zip(self._tray_actions, [tr('显示主界面'), tr('完整运行'), tr('设置'), tr('退出')]):
             action.setText(text)
@@ -1413,27 +1456,30 @@ class MainWindow(FluentWindow):
         self._do_quit()
 
     def _saveWindowState(self):
-        """保存窗口尺寸、位置和最大化状态到配置文件（批量一次落盘）"""
+        """保存侧栏开合状态，并按窗口记忆设置一并保存窗口几何。"""
         try:
             is_maximized = self.isMaximized()
-            log.debug(f"[config-save] 退出保存窗口状态开始: maximized={is_maximized}")
+            log.debug(f"[config-save] 保存窗口状态开始: maximized={is_maximized}")
 
-            # 只在非最大化状态下保存窗口尺寸和位置
-            values = {'window_maximized': is_maximized}
-            if not is_maximized:
+            values = {'window_sidebar_width': self.sidebar.targetWidth}
+            if not self.isFullScreen():
+                values['window_maximized'] = is_maximized
+            geometry = self.sidebar.settledGeometry()
+            if geometry is not None:
                 window_memory = cfg.get_value('window_memory', 'size')
                 if window_memory in ('size', 'size_and_position'):
-                    values['window_width'] = self.width()
-                    values['window_height'] = self.height()
+                    # 动画中退出也保存按钮选择的最终档位与对应的窗口边界。
+                    values['window_width'] = geometry.width()
+                    values['window_height'] = geometry.height()
                 if window_memory in ('position', 'size_and_position'):
-                    values['window_x'] = self.x()
-                    values['window_y'] = self.y()
+                    values['window_x'] = geometry.x()
+                    values['window_y'] = geometry.y()
             # 批量一次落盘：逐项 set_value 会保存多次，放大与更新器并发写的冲突窗口
             cfg.set_values(values)
-            log.debug("[config-save] 退出保存窗口状态完成")
+            log.debug("[config-save] 保存窗口状态完成")
         except Exception as e:
             import traceback
-            log.error(f"[config-save] 退出保存窗口状态失败: {e}\n{traceback.format_exc()}")
+            log.error(f"[config-save] 保存窗口状态失败: {e}\n{traceback.format_exc()}")
 
     def _on_config_file_changed(self):
         """重新加载配置文件并刷新界面"""
@@ -1472,6 +1518,9 @@ class MainWindow(FluentWindow):
             state = self.settingInterface.captureViewState()
             replacement = SettingInterface(self)
             self.taskInterface.rebuild()
+            special = self.builtPage('specialInterface')
+            if special is not None:
+                special.rebuild()
             self._replace_settings_interface(replacement, state)
             replacement = None
             if self._search_popup is not None and self._search_popup.isVisible():
@@ -1521,11 +1570,20 @@ class MainWindow(FluentWindow):
         """执行退出前的清理并退出程序
         e: 可选的 QCloseEvent，用于调用 e.accept()
         """
+        if self._quitting:
+            if e is not None:
+                e.accept()
+            return
         close_twin = getattr(self.builtPage('toolsInterface'), "closeDesktopTwin", None)
         if close_twin and not close_twin():
             if e is not None:
                 e.ignore()
             return
+        # 保存窗口和清理任务期间会处理 Qt 事件，先停止定时器并拦住已排队的回调。
+        self._quitting = True
+        self._startup_checks_timer.stop()
+        for check in self.findChildren(NetworkCheckThread):
+            check.cancelAndWait()
         self._cancelTaskExit()
         # 保存窗口尺寸和最大化状态
         log.info(f"[config-save] 主程序退出，保存窗口状态 PID={os.getpid()}（更新期间此处会与更新器并发写配置）")

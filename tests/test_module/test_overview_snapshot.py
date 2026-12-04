@@ -141,6 +141,15 @@ def test_power_summary_follows_the_order_of_use():
     assert cards.summary("power", cfg) == "体力计划 · 1 项"
 
 
+def test_currency_wars_summary_shows_mode_and_rank_difficulty():
+    cfg = _Config(**YAML(typ="safe").load(Path("assets/config/config.example.yaml")))
+    assert cards.summary("weekly_currencywars", cfg) == "超频博弈 · 最低职级"
+    cfg.currencywars_type, cfg.currencywars_rank_difficulty = "normal", "promotion_cap"
+    assert cards.summary("weekly_currencywars", cfg) == "标准博弈 · 晋升点封顶档"
+    cfg.currencywars_rank_difficulty = "unknown"
+    assert cards.summary("weekly_currencywars", cfg) == "标准博弈"
+
+
 @pytest.mark.parametrize("material,memory,expected", [
     (False, False, "检查实训活跃度"),
     (True, False, "合成材料"),
@@ -191,6 +200,45 @@ def test_each_check_and_isolated_failure():
     snapshot = get("cloud")
     assert snapshot.unavailable == ("power",) and snapshot.power is None
     assert snapshot.daily and snapshot.weekly and snapshot.greeting
+
+
+def test_repeatable_steps_use_the_accounts_game_day_and_observed_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(runs, "runs_dir", lambda: str(tmp_path))
+    cfg = _Config(**YAML(typ="safe").load(Path("assets/config/config.example.yaml")))
+    cfg.bound_account, cfg.account_inherited, cfg.refresh_hour = "A", "A", 6
+    cfg.activity_enable = cfg.reward_enable = cfg.power_enable = True
+    cfg.reward_redemption_code_enable = cfg.asset_manager_enable = cfg.asset_lc3_star_superimpose_enable = True
+    now = datetime(2026, 11, 23, 8)
+
+    def save(serial, task, status, start, end, **fields):
+        record = dict(task=task, status=status, started_at=f"2026-11-23T{start}:00",
+                      ended_at=f"2026-11-23T{end}:00", **fields)
+        (tmp_path / f"20261123-050000-{serial:04d}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    save(1, "main", "failed", "05:55", "06:12", steps=[
+        {"id": "redemption", "status": "success", "ended_at": "2026-11-23T05:59:59"},
+        {"id": "activity", "status": "success", "ended_at": "2026-11-23T06:00:00"},
+        {"id": "support", "status": "success"},  # 跨刷新点的旧记录无法归属到今天
+        {"id": "reward", "status": "failed"},
+    ])
+    save(2, "power", "success", "06:20", "06:22")  # 只有整次结果的旧单项记录
+    save(3, "routine", "stopped", "06:30", "06:32", steps=[{"id": "reward", "status": "skipped"}])
+    save(4, "redemption", "success", "06:40", "06:41", account={"uid": "B"})
+    save(5, "main", "success", "07:00", "07:01")  # 缺少明细，不能推断所有项目成功
+
+    hist = history.read_history(now, cfg)
+    assert hist.completed_steps == {"activity", "power"}
+    snapshot = build_snapshot(cfg, now=now, connection=("local", False, None), is_file=lambda _: True)
+    states = {row.id: row.status for row in snapshot.plan}
+    assert states["activity"] == states["power"] == "done_repeat"
+    assert states["reward"] == states["redemption"] == "pending"
+    assert states["lc3"] == "suspended"
+    cfg.activity_enable = False
+    rows = cards.preview(cfg, now, current_step="power", completed_steps=hist.completed_steps)
+    assert {r.id: r.status for r in rows if r.id in ("power", "activity")} == {"power": "running", "activity": "disabled"}
+    assert not history.read_history(now + timedelta(days=1), cfg).completed_steps
+    cfg.bound_account = cfg.account_inherited = None
+    assert "redemption" not in history.read_history(now, cfg).completed_steps
 
 
 @pytest.mark.parametrize("backend,saved,shown,hidden", [
@@ -266,7 +314,43 @@ def test_weeklies_keep_completion_when_disabled_and_respect_refresh_hour():
     cfg.currencywars_timestamp = datetime(2026, 11, 22, 18).timestamp()
     def weekly(at):
         return {item.id: item for item in cards.weekly_items(cfg, at, False)}
-    before = weekly(datetime(2026, 11, 23, 8, 59, 59))["currencywars"]
-    after = weekly(datetime(2026, 11, 23, 9))["currencywars"]
+    before = weekly(datetime(2026, 11, 23, 8, 59, 59))["weekly_currencywars"]
+    after = weekly(datetime(2026, 11, 23, 9))["weekly_currencywars"]
     assert before.completed and not before.enabled and not after.completed
     assert [i.id for i in cards.weekly_items(cfg, datetime(2026, 11, 23, 9), True)] == ["echo"]
+
+
+@pytest.mark.parametrize("touch", [False, True])
+def test_only_the_desktop_full_run_order_can_be_adjusted(touch):
+    cfg = _Config(**YAML(typ="safe").load(Path("assets/config/config.example.yaml")))
+    snapshot = build_snapshot(cfg, history_reader=lambda now: None, shortcuts_reader=lambda config: (),
+                              connection=("adb" if touch else "local", touch, None), is_file=lambda path: False)
+    assert snapshot.plan_orderable is not touch
+
+
+def test_single_currency_wars_run_and_the_full_run_step_are_named_and_retried_separately():
+    from module.overview.run_data import run_steps, task_name
+    # 单独运行货币战争记作 currencywars，完整运行里领每周积分奖励的一步记作 weekly_currencywars。
+    assert task_name("currencywars", step="currencywars") == "货币战争"
+    assert task_name("routine", step="weekly_currencywars") == "货币战争积分奖励"
+    record = {"task": "currencywars", "started_at": "2026-11-23T10:00:00", "ended_at": "2026-11-23T10:40:00",
+              "status": "failed", "steps": [{"id": "currencywars", "status": "failed", "seconds": 2400}]}
+    single = history.read_record("20261123-100000-abcd", record)
+    full = history.read_record("20261123-100000-abce", {**record, "task": "main", "steps": [
+        {"id": "weekly_currencywars", "status": "failed", "seconds": 2400}]})
+    assert [step.name for step in single.steps] == ["货币战争"]
+    assert [step.name for step in full.steps] == ["货币战争积分奖励"]
+    now = datetime(2026, 11, 23, 11)
+    greeting = make_greeting(now, None, None, history.History(single), (), None)
+    assert greeting.title == "货币战争没有完成"
+    assert (greeting.buttons[-1].id, greeting.buttons[-1].target) == ("start_task", "currencywars")
+    greeting = make_greeting(now, None, None, history.History(full), (), None)
+    assert greeting.title == "货币战争积分奖励没有完成"
+    assert (greeting.buttons[-1].id, greeting.buttons[-1].target) == ("retry_step", "weekly_currencywars")
+    # 升级前的完整运行记录里，这一步还叫 currencywars，按任务名显示。
+    assert [step.name for step in run_steps({**record, "task": "main"}, "main", "failed")] == ["货币战争"]
+    assert task_name("routine", step="currencywars") == "货币战争"
+    live = LiveRun("currencywars", "货币战争", "execute", "currencywars")
+    assert make_greeting(now, live, None, None, (), None).title == "正在运行：货币战争"
+    live = replace(live, task="main", name="完整运行", step="weekly_currencywars")
+    assert make_greeting(now, live, None, None, (), None).title == "正在运行：货币战争积分奖励"

@@ -6,9 +6,9 @@ from unittest.mock import Mock
 import sys
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon, QPixmap
-from qfluentwidgets import FluentIcon, Theme, isDarkTheme, setTheme
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QIcon, QPalette, QPixmap
+from qfluentwidgets import FluentIcon, Theme, isDarkTheme, setTheme, themeColor
 
 from app.common.mascot import Mascot
 from module.config import cfg
@@ -86,6 +86,25 @@ def test_theme_preferences_follow_system_only_in_auto_without_icon_refresh(windo
     assert window.windowIcon().pixmap(32, 32).toImage() == QIcon('./assets/logo/March7th.ico').pixmap(32, 32).toImage()
 
 
+@pytest.mark.parametrize('window', [{'evernight_unlocked': True, 'ui_theme': 'evernight'}], indirect=True)
+def test_settings_task_link_color_is_independent_of_theme_switch_order(window, qtbot, monkeypatch):
+    from app.common.design_tokens import DARK
+
+    monkeypatch.setattr(cfg, 'set_value', cfg.config.__setitem__)
+    settings = window.settingInterface
+    window.stackedWidget.setAnimationEnabled(False)
+    window.switchTo(settings)
+    settings.showCategory('appearance')
+    link = settings.hint.actionButton
+    qtbot.waitUntil(link.isVisible)
+    combo = settings.themeCard.comboBox
+    for theme in ('evernight', 'dark', 'light', 'evernight', 'light', 'dark'):
+        combo.setCurrentIndex(combo.findData(theme))
+        link.ensurePolished()
+        expected = DARK.evernight_accent if theme == 'evernight' else DARK.deep_pink
+        assert link.palette().color(QPalette.ColorRole.ButtonText).name() == expected, theme
+
+
 def test_fixed_themes_stop_qt_following_the_system_color_scheme(window, monkeypatch):
     """Qt resets Mica and the palette on system theme changes unless a color scheme is pinned."""
     from app.tools import check_theme_change
@@ -109,6 +128,61 @@ def test_fixed_themes_stop_qt_following_the_system_color_scheme(window, monkeypa
     assert requested == [Qt.ColorScheme.Light, Qt.ColorScheme.Dark, Qt.ColorScheme.Unknown, Qt.ColorScheme.Dark]
 
 
+@pytest.mark.parametrize('window', [{'ui_theme': 'dark'}, {'ui_theme': 'evernight', 'evernight_unlocked': True}],
+                         indirect=True)
+def test_visible_window_keeps_readable_frame_when_switching_to_light(window, qtbot, monkeypatch):
+    from app.common import accent
+    from app.tools import check_theme_change
+
+    monkeypatch.setattr(cfg, 'set_value', cfg.config.__setitem__)
+    settings = window.settingInterface
+    window.stackedWidget.setAnimationEnabled(False)
+    window.switchTo(settings)
+    settings.showCategory('appearance')
+    qtbot.waitUntil(settings.titleLabel.isVisible)
+    # Also exercise the Windows backdrop path on Qt platforms without a native Mica surface.
+    monkeypatch.setattr(window, 'isMicaEffectEnabled', lambda: True)
+    label = settings.titleLabel
+    previous_background = window.backgroundColor
+    frames = []
+    repaint = window.repaint
+
+    def record_repaint():
+        repaint()
+        image = window.grab(QRect(label.mapTo(window, QPoint()), label.size())).toImage()
+        pixels = [image.pixelColor(x, y) for y in range(image.height()) for x in range(image.width())]
+        frames.append((min(c.alpha() for c in pixels), min(c.lightness() for c in pixels),
+                       max(c.lightness() for c in pixels)))
+
+    monkeypatch.setattr(window, 'repaint', record_repaint)
+
+    at_mica = []
+    monkeypatch.setattr(window.windowEffect, 'setMicaEffect',
+                        lambda *_: at_mica.append(window.updatesEnabled()))
+    at_scheme = []
+    hints = check_theme_change.QApplication.instance().styleHints()
+
+    def pin_scheme(scheme):
+        foreground = label.palette().color(QPalette.ColorRole.WindowText)
+        at_scheme.append((scheme, foreground.lightness(), window.windowTitle()))
+        hints.setColorScheme(scheme)
+
+    monkeypatch.setattr(check_theme_change, 'QApplication',
+                        Mock(instance=lambda: Mock(styleHints=lambda: Mock(setColorScheme=pin_scheme))))
+
+    extra_style_pass = Mock(wraps=accent.getStyleSheet)
+    monkeypatch.setattr(accent, 'getStyleSheet', extra_style_pass)
+    combo = settings.themeCard.comboBox
+    combo.setCurrentIndex(combo.findData('light'))
+    assert len(at_scheme) == 1
+    scheme, foreground, title = at_scheme[0]
+    assert scheme == Qt.ColorScheme.Light and foreground < 128 and title == 'March7th Assistant'
+    assert any(alpha == 255 and background < 128 < text for alpha, background, text in frames)
+    assert at_mica and not any(at_mica)
+    assert window.updatesEnabled() and window.backgroundColor == previous_background and not isDarkTheme()
+    extra_style_pass.assert_not_called()
+
+
 def test_external_config_reload_applies_theme_and_updates_setting(window, monkeypatch):
     from module import notification
     from app.tools import check_theme_change
@@ -122,6 +196,7 @@ def test_external_config_reload_applies_theme_and_updates_setting(window, monkey
     assert window.settingInterface.themeCard.comboBox.currentData() == 'dark'
 
 
+@pytest.mark.full_window
 def test_overview_refresh_allows_window_to_apply_external_settings(qtbot, tmp_path, request, monkeypatch):
     from module import notification
 
@@ -160,13 +235,88 @@ def test_overview_refresh_allows_window_to_apply_external_settings(qtbot, tmp_pa
 ], indirect=['window'])
 def test_sponsor_code_follows_theme(window, monkeypatch, theme, image):
     from app import main_window as module
-    box = Mock()
-    monkeypatch.setattr(module, 'MessageBoxSupport', box)
+    dialogs = []
+    monkeypatch.setattr(module.MessageBoxSupport, 'exec', lambda box: dialogs.append(box))
     setTheme(theme)
     window.navigationInterface.widget('avatar').clicked.emit(True)
-    path = Path(box.call_args.args[2])
-    assert path.name == image and path.is_file()
-    box.return_value.exec.assert_called_once_with()
+    box, = dialogs
+    artwork = box._supportPixmap.toImage()
+    assert not artwork.isNull()
+    assert artwork == QPixmap(str(Path('assets/app/images') / image)).toImage()
+    if image == 'sponsor_evernight.webp':
+        run = window.workflowInterface.runButton
+        run.setEnabled(True)
+        red = themeColor().name()
+        assert run.grab().toImage().pixelColor(9, 7).name() == red
+        assert box.yesButton.grab().toImage().pixelColor(9, 7).name() == red
+        assert artwork.pixelColor(330, 235).name() == red  # 点赞圆底的左侧，避开白色手势。
+
+
+@pytest.mark.parametrize('window', [{'evernight_unlocked': True, 'ui_theme': 'evernight'}], indirect=True)
+def test_evernight_information_notices_match_help_card(window):
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QWidget
+    from app.common.design_tokens import EVERNIGHT_LAVENDER
+    from app.card.adb_setting_cards import _StatusRow
+    from app.components.notice_bar import NoticeBar
+    from app.help.blocks import CalloutView
+    from app.help.side import SupportCard
+    from app.overview.cards import CheckItem
+    from app.pages.common import NoticeStrip
+    from app.tools import adb_service
+    from module.docs.model import Callout
+    from module.overview.types import Check
+
+    def background_samples(widget):
+        widget.setFixedSize(320, 140)
+        image = QImage(widget.size(), QImage.Format.Format_RGB32)
+        image.fill('#202020')
+        widget.render(image, renderFlags=QWidget.RenderFlag(0))
+        return [image.pixelColor(x, 8) for x in (15, 160, 305)]
+
+    reference = background_samples(SupportCard(window))
+    assert reference[0].red() > reference[0].blue() and reference[-1].blue() > reference[-1].red()
+    strip = NoticeStrip(window)
+    check = CheckItem(Check('push', 'info', '', '', ''), evernight=True, parent=window)
+    callout = CalloutView(Callout('info', (), ()), None, window)
+    status = _StatusRow(window)
+    bars = [NoticeBar(parent=window, accent=accent) for accent in (False, True)]
+    for widget in (strip, check, callout, status, *bars):
+        for actual, expected in zip(background_samples(widget), reference):
+            assert max(abs(a - b) for a, b in zip(actual.getRgb(), expected.getRgb())) <= 1
+        icon = widget.icon if widget in (callout, status) else widget.iconWidget
+        image = icon.grab().toImage()
+        scale = image.devicePixelRatio()
+        assert image.pixelColor(round(3 * scale), round(8 * scale)).name() == EVERNIGHT_LAVENDER
+
+    strip.setKind('warning', True)
+    assert len({color.name() for color in background_samples(strip)}) == 1
+    status.setStatus(adb_service.WARN)
+    assert len({color.name() for color in background_samples(status)}) == 1
+
+
+@pytest.mark.parametrize('window', [{'evernight_unlocked': True, 'ui_theme': 'evernight'}], indirect=True)
+def test_floating_info_bar_follows_open_window_theme(window):
+    from qfluentwidgets import InfoBarPosition, setThemeColor, themeColor
+    from app.common.design_tokens import EVERNIGHT_LAVENDER, MARCH7TH_PINK
+    from app.components.notice_bar import InfoBar
+
+    bar = InfoBar.info('提示', '可以在设置中重新打开向导', duration=-1, position=InfoBarPosition.NONE, parent=window)
+
+    def samples():
+        image = bar.grab().toImage()
+        dpr = image.devicePixelRatio()
+        left, right = (image.pixelColor(round(x * dpr), round(4 * dpr)) for x in (10, bar.width() - 10))
+        icon = bar.iconWidget.grab().toImage()
+        return left, right, icon.pixelColor(round(13 * dpr), round(17 * dpr)).name()
+
+    left, right, icon = samples()
+    assert left.red() > right.red() and right.blue() > left.blue()
+    assert icon == EVERNIGHT_LAVENDER
+    setThemeColor(MARCH7TH_PINK, save=False)
+    left, right, icon = samples()
+    assert left == right and icon == themeColor().name()
+    bar.close()
 
 
 def test_unrelated_config_reload_in_tray_does_not_reapply_theme(window, monkeypatch):
@@ -249,7 +399,8 @@ def test_default_size_memory_and_navigation(window_size_case, window):
     assert window.height() == window_size_case
     assert window.minimumHeight() == 640
     navigation = window.navigationInterface
-    routes = ('accountsInterface', 'searchBox', 'homeInterface', 'taskInterface', 'logInterface', 'warpInterface',
+    routes = ('accountsInterface', 'searchBox', 'homeInterface', 'taskInterface', 'specialInterface', 'logInterface',
+              'warpInterface',
               'toolsInterface', 'workflowInterface', 'helpInterface', 'startGameButton', 'avatar',
               'settingInterface')
     assert tuple(navigation.panel.items) == routes

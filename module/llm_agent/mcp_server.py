@@ -309,7 +309,7 @@ def setup_logging() -> None:
     if sys.stderr is not None:
         handlers.append(logging.StreamHandler(sys.stderr))
     else:
-        sys.stdout = sys.stderr = open(os.devnull, "w")
+        sys.stdout = sys.stderr = open(os.devnull, "w", encoding="utf-8")
     logging.basicConfig(level=logging.INFO, handlers=handlers, force=True,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 

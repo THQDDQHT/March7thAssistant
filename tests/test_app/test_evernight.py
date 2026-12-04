@@ -15,7 +15,6 @@ from app.common.theme_assets import application_icon_path
 from app.common.accent import EVERNIGHT_RED, MARCH7TH_PINK
 from app.common.window_icon import set_application_icon
 from app.components.evey_animation import EveyAnimation
-from app.overview.style import animations_enabled
 from module.config import cfg
 from tests.test_app.test_language_switch import window, switch_language
 
@@ -117,7 +116,7 @@ def test_greeting_background_crossfades_at_midpoint_below_text_and_buttons(windo
     intro.timeline.setCurrentTime(intro.DURATION_MS // 2)
     fade.animation.pause()
     assert mascot._pixmap.cacheKey() not in (0, march7th)
-    assert (mascot.animation.state() == mascot.animation.State.Running) == animations_enabled()
+    assert mascot.animation.state() == mascot.animation.State.Running  # 测试里「显示动画」固定为开启，见 conftest
     assert fade.isVisible() and fade.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
     assert greeting._mode() == "evernight"
     layers = greeting.children()
@@ -187,7 +186,7 @@ def test_real_button_changes_all_branding_and_restores_without_starting_tasks(wi
         animation.timeline.setCurrentTime(moment)
         assert page.greeting._mode() == 'dark'
         assert window.windowTitle() == 'March7th Assistant'
-        assert mascot.pose() == original_pose
+        assert mascot.pose() == Mascot.DIZZY
         assert window.windowIcon().pixmap(32, 32).toImage() == dark_march_icon
         assert window.titleBar.iconLabel.pixmap().toImage() == dark_march_titlebar
         assert all(art.isHidden() for art in (
@@ -326,6 +325,7 @@ def test_tenth_logo_click_saves_unlock_and_theme(
         assert window.windowTitle() == 'Evernight Assistant'
     combo.setCurrentIndex(combo.findData(cancel_theme))
     assert window._evey_animation is None
+    assert window.homeInterface.greeting.mascot.pose() != Mascot.DIZZY
     assert window.homeInterface.greeting.crossfade.isHidden()
     assert window.homeInterface.greeting.crossfade._previous is None
     assert window.windowTitle() == 'March7th Assistant'
@@ -408,8 +408,8 @@ def test_unlocked_theme_survives_settings_reload_and_restart(window, qtbot, monk
     assert restarted._evey_animation is None
 
 
-@pytest.mark.parametrize('source', ['logo', 'mascot'])
-@pytest.mark.parametrize('writes_suspended', [False, True])
+# 点哪里解锁和配置为什么写不进去互不影响，两两组合会多建两次主窗口；各取值覆盖一次即可。
+@pytest.mark.parametrize('source, writes_suspended', [('logo', False), ('mascot', True)])
 def test_unlock_can_be_retried_when_config_is_unwritable(window, qtbot, monkeypatch, writes_suspended, source):
     monkeypatch.setattr(cfg, 'set_values', type(cfg).set_values.__get__(cfg))
     cfg.save_config()
@@ -455,6 +455,7 @@ def test_unavailable_saved_theme_keeps_the_unlocked_option(unavailable_evernight
     assert cfg.get_value('evernight_unlocked') is True
 
 
+@pytest.mark.macos  # 标题栏装饰在 macOS 上对齐原生红绿灯按钮
 def test_evey_artwork_positions_preserve_controls(window, qtbot, monkeypatch, tmp_path):
     from PySide6.QtCore import QRect
     monkeypatch.setattr(cfg, 'set_value', Mock(side_effect=lambda key, value: cfg.config.__setitem__(key, value)))
@@ -779,8 +780,10 @@ def test_mascot_unlocks_after_ten_and_five_more_then_stays_quiet(window, qtbot, 
     assert combo.currentData() == 'evernight'
     animation = window._evey_animation
     assert animation is not None
+    assert mascot.pose() == Mascot.DIZZY
     animation.timeline.setCurrentTime(animation.DURATION_MS // 2)
     assert greeting._mode() == 'evernight' and greeting.themeButton.isVisible()
+    assert mascot.pose() == original_pose and mascot._evernight
 
     # 解锁以后再连点：小人照样弹，但不出提示、不换眼花，也不改用户选的主题。
     combo.setCurrentIndex(combo.findData('light'))
@@ -954,6 +957,7 @@ def test_shell_group_rebuilds_for_each_icon_and_restores_original_identity(qtbot
     assert owner._taskbar_properties.store is None
 
 
+@pytest.mark.full_window
 def test_locked_session_does_not_decode_evernight_artwork(qtbot, monkeypatch, request):
     from app.common import evernight_artwork as artwork
     from app.components import evey_animation
@@ -982,6 +986,7 @@ def test_locked_session_does_not_decode_evernight_artwork(qtbot, monkeypatch, re
         assert reads == []
         assert artwork.evernight_artwork.cache_info().currsize == 0
         click_logo(window, qtbot)
+        qtbot.waitUntil(lambda: window._evey_animation is not None, timeout=5000)
         expected = sorted(('icon.ico', 'evey-floating.png',
                            'evey-decoration-folded.png', 'evey-decoration-upright.png', 'evey-decoration-wide.png'))
         assert sorted(reads) == expected
@@ -994,6 +999,7 @@ def test_locked_session_does_not_decode_evernight_artwork(qtbot, monkeypatch, re
         artwork.evernight_artwork.cache_clear()
 
 
+@pytest.mark.full_window
 def test_unreadable_optional_icon_leaves_ordinary_app_usable(qtbot, monkeypatch, request, tmp_path):
     from app.common import evernight_artwork as artwork
 

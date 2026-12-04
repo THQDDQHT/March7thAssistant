@@ -23,17 +23,23 @@ import rikka.shizuku.Shizuku
 import java.io.File
 import java.io.OutputStream
 import java.time.LocalDate
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
+import top.m7a.ui.errorInfo
+import top.m7a.ui.label
 
 enum class ServiceState { IDLE, RECOVERING, STARTING, CONNECTED, CLEANING }
 enum class GameState { OFF, STARTING, FLASHING, RETURNING, READY, MANUAL_LOGIN }
 enum class TaskPhase { IDLE, PREPARING, WAITING_FOR_GAME, RUNNING, STOPPING, CLEANING, SUCCEEDED, STOPPED, FAILED }
+/** 云·星穹铁道启动时所在的页面，Python 的 CloudAppStartup 按大厅、排队、进入游戏报来。 */
+enum class CloudStage { LOBBY, QUEUE, GAME }
 
 data class TaskState(
     val privilege: Privilege = Privilege.SHIZUKU,
     val permission: PermissionState = PermissionState.NOT_RUNNING,
+    val shizukuAndroid17Warning: Boolean = false,
     val service: ServiceState = ServiceState.IDLE,
     val displayId: Int? = null,
     val gameDisplayId: Int? = null,
@@ -50,6 +56,11 @@ data class TaskState(
     /** Python 记下的上次完成每日实训和历战余响的时间（毫秒），没有记录时为空。 */
     val lastDailyDone: Long? = null,
     val lastEchoDone: Long? = null,
+    /** 手机上装了的游戏客户端，回到前台和开始前刷新。 */
+    val installedClients: Set<GameClient> = emptySet(),
+    /** 本轮云·星穹铁道的启动阶段和最新排队进度（Python 记录的原文），不是云游戏时为空。 */
+    val cloudStage: CloudStage? = null,
+    val cloudProgress: String? = null,
 ) {
     val busy: Boolean
         get() = service == ServiceState.RECOVERING || phase in setOf(
@@ -106,10 +117,18 @@ class TaskController private constructor(private val context: Context) {
         runCatching { logFile.readRunLog(LOG_LINES).map { it.forDisplay(tracebackFallback) } }.getOrDefault(emptyList())
     )
     private val previewData = MutableStateFlow<GamePreviewSource?>(null)
+    // Python 收尾时把遮挡过 UID 的出错画面写在这里，下一轮开始时和日志一起清空。
+    private val framesDir = File(context.filesDir, "run-frames")
+    private val recordFile = AtomicFile(File(context.filesDir, "last-run.json"))
+    private val recordData = MutableStateFlow(
+        runCatching { RunRecord.decode(recordFile.readFully().decodeToString()) }.getOrNull()
+    )
     private var active: TaskRun? = null
 
     val state: StateFlow<TaskState> = stateData.asStateFlow()
     val logs: StateFlow<List<LogEntry>> = logData.asStateFlow()
+    /** 最近一轮的概况，没有跑过任务时为空。 */
+    internal val lastRun: StateFlow<RunRecord?> = recordData.asStateFlow()
     internal val preview: StateFlow<GamePreviewSource?> = previewData.asStateFlow()
 
     /** 首次读取时从 project.zip 解析，和任务实际使用的数据是同一份。 */
@@ -145,8 +164,23 @@ class TaskController private constructor(private val context: Context) {
     }
 
     fun refreshPermission() {
-        stateData.update { it.copy(permission = permissionFor(it.privilege)) }
+        stateData.update { checkedPermission(it) }
     }
+
+    private fun checkedPermission(state: TaskState, privilege: Privilege = state.privilege): TaskState {
+        val permission = permissionFor(privilege)
+        val manager = if (privilege == Privilege.SHIZUKU && Build.VERSION.SDK_INT >= 37 && permission != PermissionState.READY) {
+            context.readShizukuManager(SHIZUKU_MANAGER_PACKAGE)
+        } else null
+        return state.copy(
+            privilege = privilege, permission = permission,
+            shizukuAndroid17Warning = needsAndroid17ShizukuWarning(Build.VERSION.SDK_INT, manager, permission),
+            installedClients = installedClients(),
+        )
+    }
+
+    private fun installedClients() =
+        GameClient.entries.filter { client -> client.packageName?.let(context::hasPackage) == true }.toSet()
 
     private fun permissionFor(privilege: Privilege) =
         if (privilege == Privilege.ROOT && rootProbeInFlight.get()) PermissionState.CHECKING else access.state(privilege)
@@ -156,7 +190,7 @@ class TaskController private constructor(private val context: Context) {
         val edit = prefs.edit().putBoolean("root", privilege == Privilege.ROOT)
         if (privilege == Privilege.ROOT && !prefs.contains(KEY_ROOT_VERIFIED)) edit.putBoolean(KEY_ROOT_VERIFIED, false)
         edit.apply()
-        stateData.update { it.copy(privilege = privilege, permission = permissionFor(privilege)) }
+        stateData.update { checkedPermission(it, privilege) }
         recover()
         return true
     }
@@ -212,13 +246,22 @@ class TaskController private constructor(private val context: Context) {
         }
         val steps = plannedSteps(snapshot.task, snapshot.config, LocalDate.now().dayOfWeek.value)
         if (steps.idle) return false
-        if (!context.hasPackage(DeviceAccess.GAME_PACKAGE)) return failToStart("game_not_installed")
+        val installed = installedClients()
+        stateData.update { it.copy(installedClients = installed) }
+        val client = snapshot.config.gameClient
+        if (client !in installed) {
+            // 装的是另一个客户端时，首页错误卡提供「改用」按钮。
+            return failToStart(if (installed.any { it != client }) "game_client_other" else "game_not_installed")
+        }
         if (context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
             return failToStart("keyguard_locked")
         }
         active = TaskRun(snapshot)
         stateData.update {
-            it.copy(phase = TaskPhase.PREPARING, game = GameState.OFF, errorCode = null, summary = null, steps = steps)
+            it.copy(
+                phase = TaskPhase.PREPARING, game = GameState.OFF, errorCode = null, summary = null, steps = steps,
+                cloudStage = null, cloudProgress = null,
+            )
         }
         return try {
             context.startForegroundService(Intent(context, TaskRunnerService::class.java))
@@ -237,12 +280,55 @@ class TaskController private constructor(private val context: Context) {
         main.postDelayed(run.stopTimeout, 60_000)
     }
 
-    /** 在 I/O 线程调用，复制当前一轮的 UTF-8 日志。流由调用者关闭。 */
-    fun exportLog(output: OutputStream) {
+    /** 在 I/O 线程调用，把最近一轮的日志、出错画面和手机信息打成反馈 zip。流由调用者关闭。 */
+    internal fun writeFeedback(output: OutputStream, includeFrames: Boolean) {
+        val snapshot = state.value
+        val environment = context.environmentSnapshot(snapshot.privilege, snapshot.permission, snapshot.config.gameClient)
         synchronized(logLock) {
-            logFile.inputStream().use { it.copyTo(output) }
-            diagnostics.exportTo(output)
+            val sources = FeedbackSources(
+                recordData.value, logFile, diagnostics.files(), readFeedbackFrames(framesDir),
+                environment, snapshot.config.feedbackSettings(),
+            )
+            writeFeedbackZip(output, sources, includeFrames)
         }
+    }
+
+    /** 在 I/O 线程调用，读最近一轮保存的出错画面。 */
+    internal fun feedbackFrames(): List<FeedbackFrame> = readFeedbackFrames(framesDir)
+
+    /** 在后台线程调用，把最近一轮打成待上传的报告写进 directory。内容和反馈文件是同一份。 */
+    internal fun prepareReport(directory: File, runId: String, includeFrames: Boolean, note: String): ReportPackage {
+        val snapshot = state.value
+        val environment = context.environmentSnapshot(snapshot.privilege, snapshot.permission, snapshot.config.gameClient)
+        synchronized(logLock) {
+            val record = recordData.value
+            val sources = FeedbackSources(
+                record, logFile, diagnostics.files(), readFeedbackFrames(framesDir),
+                environment, snapshot.config.feedbackSettings(),
+            )
+            // 没有正常结束的一轮记录里没有结果，错误码看界面上的（比如 interrupted）。
+            val code = record?.result?.takeUnless { it == "success" || it == "stopped" }
+                ?: snapshot.errorCode.takeIf { record?.result == null }
+            val input = ReportInput(
+                sources, includeFrames, note, code, record?.privilege ?: snapshot.privilege,
+                record?.client ?: snapshot.config.gameClient, BuildConfig.VERSION_NAME,
+            )
+            return writeReportPackage(directory, runId, input)
+        }
+    }
+
+    private fun saveRecord(record: RunRecord) {
+        runCatching {
+            val stream = recordFile.startWrite()
+            try {
+                stream.write(record.encode().encodeToByteArray())
+                recordFile.finishWrite(stream)
+            } catch (error: Exception) {
+                recordFile.failWrite(stream)
+                throw error
+            }
+        }.onFailure { Log.w("M7ATask", "Cannot save run record", it) }
+        recordData.value = record
     }
 
     internal fun begin(onFinished: () -> Unit): Boolean {
@@ -255,8 +341,7 @@ class TaskController private constructor(private val context: Context) {
                 main.removeCallbacks(run.stopTimeout)
                 active = null
                 stateData.update {
-                    it.copy(
-                        permission = access.state(it.privilege),
+                    checkedPermission(it).copy(
                         service = ServiceState.IDLE,
                         displayId = null,
                         gameDisplayId = null,
@@ -272,6 +357,13 @@ class TaskController private constructor(private val context: Context) {
                         steps = it.steps.finished(result),
                     )
                 }
+                run.record?.let { started ->
+                    val finished = started.copy(
+                        finishedAt = System.currentTimeMillis(), result = result,
+                        summary = run.summary, steps = state.value.steps,
+                    )
+                    worker.execute { saveRecord(finished) }
+                }
                 onFinished()
             }
         }
@@ -283,7 +375,28 @@ class TaskController private constructor(private val context: Context) {
         usage.preflightError(current.task, current.privilege, code)
         // 没开始的一轮不显示上一轮的步骤结果。
         stateData.update { it.copy(phase = TaskPhase.FAILED, errorCode = code, summary = null, steps = emptyList()) }
+        worker.execute { recordFailedStart(current, code) }
         return false
+    }
+
+    /** 开始前就出错也记成一轮，首页点「上报问题」报的是这次出错，而不是上一轮。 */
+    private fun recordFailedStart(snapshot: TaskState, code: String) {
+        val client = snapshot.config.gameClient
+        val now = System.currentTimeMillis()
+        val record = RunRecord(
+            UUID.randomUUID().toString(), snapshot.task, snapshot.privilege, client, now, BuildConfig.VERSION_NAME,
+            context.environmentLine(snapshot.privilege, context.getString(client.label)), finishedAt = now, result = code,
+        )
+        synchronized(logLock) {
+            logFile.writeText("")
+            diagnostics.clear()
+            framesDir.deleteRecursively()
+            logData.value = emptyList()
+        }
+        saveRecord(record)
+        appLog(LogLevel.INFO, record.environment)
+        val title = errorInfo(code, client = client)?.let { context.getString(it.title) } ?: code
+        appLog(LogLevel.ERROR, context.getString(R.string.log_task_not_started, title, code))
     }
 
     internal fun recover() {
@@ -338,6 +451,8 @@ class TaskController private constructor(private val context: Context) {
         private val timings = mutableMapOf<String, Long>()
         internal var summary: String? = null
             private set
+        internal var record: RunRecord? = null
+            private set
         private val token = newToken()
 
         internal fun execute(): String {
@@ -358,12 +473,23 @@ class TaskController private constructor(private val context: Context) {
             )
             var result = "runtime_error"
             try {
-                usageRun = usage.startTask(snapshot.task, snapshot.privilege, snapshot.config.panelOff)
+                usageRun = usage.startTask(snapshot.task, snapshot.privilege, snapshot.config.panelOff, snapshot.config.gameClient)
                 synchronized(logLock) {
                     logFile.writeText("")
                     diagnostics.clear()
+                    framesDir.deleteRecursively()
                     logData.value = emptyList()
                 }
+                val client = snapshot.config.gameClient
+                record = RunRecord(
+                    UUID.randomUUID().toString(), snapshot.task, snapshot.privilege, client, System.currentTimeMillis(),
+                    BuildConfig.VERSION_NAME, context.environmentLine(snapshot.privilege, context.getString(client.label)),
+                ).also {
+                    saveRecord(it)
+                    // 日志开头写一行手机和版本，只截日志页的反馈也带着它。
+                    appLog(LogLevel.INFO, it.environment)
+                }
+                appLog(LogLevel.DEBUG, context.lastProcessExitDescription())
                 val markerStream = marker.startWrite()
                 try {
                     markerStream.write(snapshot.privilege.name.toByteArray())
@@ -401,7 +527,7 @@ class TaskController private constructor(private val context: Context) {
                     if (cleanup.confirmed && !audioPending) marker.delete()
                 }
                 val level = if (result == "success" || result == "stopped") LogLevel.INFO else LogLevel.ERROR
-                appLog(level, "本轮结束：$result")
+                appLog(level, "$RUN_END_LOG$result")
             }
             return result
         }
@@ -423,7 +549,7 @@ class TaskController private constructor(private val context: Context) {
             val result = module.callAttr(
                 "run", workspace.path, token, Build.VERSION.SDK_INT, Build.VERSION.RELEASE, Build.MODEL,
                 "x86_64" in Build.SUPPORTED_ABIS, snapshot.task.name, settings, config.panelOff, config.muteGame,
-                language, this
+                language, this, framesDir.path,
             ).toString()
             return if (result == "runtime_error") deviceError ?: result else result
         }
@@ -551,6 +677,14 @@ class TaskController private constructor(private val context: Context) {
                 else -> GameState.STARTING
             },
         )
+
+        /** stage 是 lobby、queue 或 game。progress 是排队进度原文，只在排队时有，可能为空。 */
+        fun cloudState(stage: String, progress: String?) {
+            val value = CloudStage.entries.firstOrNull { it.name.equals(stage, ignoreCase = true) } ?: return
+            stateData.update {
+                it.copy(cloudStage = value, cloudProgress = if (value == CloudStage.QUEUE) progress ?: it.cloudProgress else null)
+            }
+        }
 
         fun gameReady(elapsedMs: Long) {
             timings["game_ready_seconds"] = elapsedMs

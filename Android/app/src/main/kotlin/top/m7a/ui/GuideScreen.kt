@@ -1,7 +1,6 @@
 package top.m7a.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -30,13 +29,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import top.m7a.BundledShizuku
 import top.m7a.PermissionState
 import top.m7a.Privilege
 import top.m7a.R
 import top.m7a.TaskState
+import top.m7a.bundledShizukuForSdk
 
 @Composable
 internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActions, navigator: Navigator) {
@@ -71,7 +71,7 @@ internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActio
                     Modifier.padding(top = 4.dp, bottom = 16.dp),
                 )
                 if (state.privilege == Privilege.SHIZUKU) {
-                    ShizukuSteps(state.permission, device, !state.busy, actions)
+                    ShizukuSteps(state.permission, device, !state.busy, actions, state.shizukuAndroid17Warning)
                 } else {
                     RootSteps(state.permission, !state.busy, actions)
                 }
@@ -83,7 +83,7 @@ internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActio
                             Text(tr(R.string.guide_ready_title), style = MaterialTheme.typography.titleMedium)
                             BodyText(tr(R.string.guide_ready_detail), Modifier.padding(top = 4.dp))
                         }
-                        Image(painterResource(R.drawable.chibi_ok), null, Modifier.padding(start = 8.dp).width(112.dp))
+                        MascotImage(R.drawable.chibi_ok, themeArt(R.drawable.chibi_ok), null, Modifier.padding(start = 8.dp).width(112.dp))
                     }
                     Button({ navigator.openTab(Tab.HOME) }, Modifier.padding(top = 12.dp).fillMaxWidth().heightIn(min = 48.dp)) {
                         Text(tr(R.string.guide_back_home))
@@ -120,7 +120,8 @@ internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActio
 }
 
 @Composable
-private fun ShizukuSteps(permission: PermissionState, device: DeviceInfo, enabled: Boolean, actions: AppActions) {
+private fun ShizukuSteps(permission: PermissionState, device: DeviceInfo, enabled: Boolean, actions: AppActions, android17Warning: Boolean) {
+    val compat = bundledShizukuForSdk(device.sdk) == BundledShizuku.ANDROID17
     val position = when (permission) {
         PermissionState.NOT_INSTALLED -> 0
         PermissionState.NOT_RUNNING -> 1
@@ -133,12 +134,19 @@ private fun ShizukuSteps(permission: PermissionState, device: DeviceInfo, enable
         else -> StepState.PENDING
     }
 
+    if (android17Warning) {
+        Notice(tr(R.string.shizuku_android17_warning), tone = Tone.WARNING)
+        BodyText(tr(R.string.shizuku_android17_migration), Modifier.padding(top = 8.dp))
+        TextButton(actions.openShizukuSettings, enabled = enabled) {
+            Text(tr(R.string.shizuku_uninstall_original))
+        }
+    }
     StepItem(1, tr(R.string.guide_install_title), stateOf(0)) {
         if (position == 0) {
-            BodyText(tr(R.string.guide_install_detail), Modifier.padding(top = 4.dp))
+            BodyText(tr(if (compat) R.string.guide_install_compat_detail else R.string.guide_install_detail), Modifier.padding(top = 4.dp))
             StepButton(tr(R.string.install_shizuku_offline), actions.installShizuku, enabled = enabled)
             TextButton(actions.downloadShizuku, enabled = enabled) {
-                Text(tr(R.string.shizuku_releases))
+                Text(tr(if (compat) R.string.shizuku_compat_releases else R.string.shizuku_releases))
             }
         } else {
             BodyText(tr(R.string.guide_install_done))

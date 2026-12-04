@@ -1,9 +1,14 @@
 """游戏登录框里切换账号的判断规则。用假号码和实机截图量出来的坐标，不碰游戏。"""
 
+import re
+from dataclasses import replace
+
 import pytest
 
 from module.accounts.errors import AccountError
 from module.accounts.login_records import (
+    BANNER,
+    DIALOG,
     Line,
     LoginSwitch,
     accounts_in,
@@ -11,6 +16,8 @@ from module.accounts.login_records import (
     classify,
     mask_hint,
     same_account,
+    with_zoomed,
+    zoom_areas,
 )
 
 TARGET, OTHER = "155******08", "166******08"  # 后两位相同，只能靠开头区分
@@ -61,6 +68,26 @@ def record_list(current, rows):
 
 def welcome(shown):
     return start_screen() + [line(f"{shown}，欢迎进入游戏", 827, 170, 351, 32)]
+
+
+def pieces(item):
+    """放大重认时一行常被拆成号码头、星号、号码尾几段。"""
+    parts = [part for part in re.split(r"(\*+)", item.text) if part]
+    width = item.w / len(parts)
+    return [Line(part, item.x + width * index, item.y, width, item.h) for index, part in enumerate(parts)]
+
+
+def clipped_ocr(frame, clipped, *, zoom=True):
+    """原尺寸下目标号码被吞掉星号旁边的字，放大重认的读法是对的，只是拆成了几段。"""
+
+    def read():
+        truth = frame()
+        lines = [replace(item, text=item.text.replace(TARGET, clipped)) for item in truth]
+        for area in zoom_areas(lines) if zoom else ():
+            lines = with_zoomed(lines, area, [piece for item in truth if item.inside(area) for piece in pieces(item)])
+        return lines
+
+    return read
 
 
 class FakeGame:
@@ -160,6 +187,19 @@ def test_matching_ignores_star_count_but_needs_both_ends():
     assert banner_account("欢迎进入游戏") == ""
 
 
+def test_email_matching_tolerates_ocr_lookalikes():
+    # 用户反馈：欢迎横幅里邮箱的 .com 被认成 .c0m，进的明明是目标账号却被判成别人。
+    assert same_account("p***@example.com", "pl****e@example.c0m")
+    assert same_account("p***@example.com", "pl****e@example,com")
+    assert same_account("pl***@example.com", "p1****e@examp1e.com")
+    assert same_account("o***@example.com", "0h****e@example.com")
+    assert not same_account("p***@example.com", "pl****e@example.org")
+    assert not same_account("p***@example.com", "ql****e@example.com")
+    assert banner_account("pl****e@example.c0m，欢迎进入游戏") == "pl****e@example.c0m"
+    assert banner_account("pl****e@example,com，欢迎进入游戏") == "pl****e@example,com"
+    assert banner_account(f"{TARGET}欢迎进入游戏") == TARGET  # OCR 漏了逗号
+
+
 @pytest.mark.parametrize(("lines", "screen"), [
     (title(), "title"),
     (start_screen(), "title"),
@@ -195,6 +235,47 @@ def test_selected_record_is_entered_directly():
     game = FakeGame(screen="box", current=TARGET)
     assert run(game.switch())
     assert game.clicks == [(961, 626)]
+
+
+def test_email_record_is_entered_despite_ocr_lookalikes():
+    email = "pl****e@example.com"
+    game = FakeGame(records=((OTHER, "刚刚"), (email, "46分钟前")), valid=(email, OTHER))
+    frame = game.frame
+    # 横幅和登录框字体不同，OCR 只在横幅里把 o 认成 0。
+    game.frame = lambda: [line(item.text.replace(".com", ".c0m"), item.x, item.y, item.w, item.h)
+                          if "欢迎" in item.text else item for item in frame()]
+    switch = LoginSwitch("p***@example.com", logout=True, frame=game.frame, click=game.click,
+                         checked=game.checked, clock=lambda: game.time)
+    assert run(switch)
+    assert switch.entered and game.current == email
+
+
+def test_record_clipped_by_ocr_is_found_by_zoomed_reading():
+    # issue #1486：登录记录里的号码在原尺寸下被吞掉星号后面的一位（末尾 22 认成 2），放大两倍再认才对。
+    clipped = "155*****0"
+    game = FakeGame()
+    game.frame = clipped_ocr(game.frame, clipped, zoom=False)
+    with pytest.raises(AccountError) as error:
+        run(game.switch())
+    assert error.value.reason == "account_record_missing"
+    game = FakeGame()
+    game.frame = clipped_ocr(game.frame, clipped)
+    switch = game.switch()
+    assert run(switch)  # 欢迎横幅里的号码同样被吞字，也靠放大的读法确认
+    assert switch.entered and game.current == TARGET
+    assert game.clicks == [(1830, 401), (1088, 678), (1198, 496), (825, 652), (961, 626)]
+
+
+def test_zoomed_reading_stays_on_its_own_row():
+    lines = record_list(OTHER, [(OTHER, "刚刚"), (TARGET, "46分钟前")])
+    assert zoom_areas(lines) == [DIALOG]
+    assert zoom_areas(welcome(TARGET)) == [BANNER]
+    assert zoom_areas(logout_dialog()) == []
+    merged = with_zoomed(lines, DIALOG, [piece for item in lines if item.inside(DIALOG) for piece in pieces(item)])
+    assert [item.zoomed for item in accounts_in(merged)] == [OTHER, OTHER, TARGET]
+    assert [item for item in merged if "*" not in item.text] == [item for item in lines if "*" not in item.text]
+    # 放大后这一行没认出号码，就只用原来的读法。
+    assert with_zoomed(lines, DIALOG, [line("刚刚", 789, 591, 68, 24)]) == lines
 
 
 def test_keep_option_is_selected_first():

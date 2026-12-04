@@ -1,10 +1,10 @@
 """总览页的配色、时间文字和几个小工具。颜色取自 app.common.design_tokens。"""
 import sys
 
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QLinearGradient
 from qfluentwidgets import FluentIcon, isDarkTheme
 
-from app.common.design_tokens import DARK, LIGHT
+from app.common.design_tokens import DARK, EVERNIGHT_LAVENDER, LIGHT
 from app.common.icon import UiIcon
 from module.localization import tr
 from module.overview.labels import format_duration
@@ -12,7 +12,7 @@ from module.overview.labels import format_duration
 GREETING_TONES = {"ready": "success", "running": "accent", "completed": "success", "failed": "error",
                   "setup": "warning", "stopped": "neutral"}
 PLAN_TONES = {"pending": "accent", "running": "accent", "claim_only": "accent",
-              "done_day": "success", "done_week": "success", "done_month": "success"}
+              "done_day": "success", "done_week": "success", "done_month": "success", "done_repeat": "success"}
 RESULT_TONES = {"success": "success", "failed": "error", "partial": "error", "aborted": "error",
                 "interrupted": "warning", "blocked": "warning", "running": "accent"}
 CHECK_TONES = {"error": "error", "warning": "warning", "info": "info"}
@@ -72,6 +72,22 @@ def tone(kind, evernight=False):
         color, light_background = named[kind]
         return (with_alpha(color, 0.16) if dark else QColor(light_background)), QColor(color)
     return (QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 12)), text_color(secondary=True)
+
+
+def hint_gradient(rect, evernight):
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    gradient.setColorAt(0, with_alpha(brand(evernight), 0.16))
+    end = QColor(EVERNIGHT_LAVENDER if evernight else palette().sky_blue)
+    end.setAlpha(34 if isDarkTheme() else 40)
+    gradient.setColorAt(1, end)
+    return gradient
+
+
+def notice_colors(kind, evernight, rect):
+    background, foreground = tone(kind, evernight)
+    if evernight and kind == "info":
+        return hint_gradient(rect, evernight), QColor(EVERNIGHT_LAVENDER)
+    return background, foreground
 
 
 def resolve_icon(name, default=FluentIcon.APPLICATION):

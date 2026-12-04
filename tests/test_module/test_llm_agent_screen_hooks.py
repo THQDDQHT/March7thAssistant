@@ -5,9 +5,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import cv2  # noqa: F401 - preload C extension before patch.dict(sys.modules)
 import pytest
 
 from module.llm_agent import config as lc
@@ -65,6 +66,9 @@ def _build_screen(monkeypatch):
     cfg.get_value.side_effect = lambda key, default=None: default
     stubs = {
         "module.automation": _stub("module.automation", auto=_FakeAuto()),
+        "module.automation.input_base": _stub(
+            "module.automation.input_base",
+            input_deadline=MagicMock(get=lambda: None)),
         "module.automation.background_input": _stub(
             "module.automation.background_input",
             InputInterrupted=_InputInterrupted, GameWindowLost=_GameWindowLost),
@@ -74,7 +78,7 @@ def _build_screen(monkeypatch):
             ProfileAssetNotFoundError=_ProfileAssetNotFoundError,
             TouchProfileInputError=_TouchProfileInputError,
             get_control_backend=lambda cfg: cfg.control_backend,
-            get_ui_profile=lambda cfg: MagicMock()),
+            get_ui_profile=lambda cfg: SimpleNamespace(name=getattr(cfg, "ui_profile", "pc_1080"), resolution=(1920, 1080))),
         "module.game.adb_transport": _stub("module.game.adb_transport", AdbError=_AdbError),
         "module.logger": _stub("module.logger", log=MagicMock()),
     }
@@ -368,4 +372,15 @@ class TestTimeoutRecoveryIntegration:
             screen.wait_for_screen_change("main", max_recursion=0, on_timeout=on_timeout)
 
         assert caught.value is error
+        screen.change_to.assert_not_called()
+
+    def test_touch_profile_never_triggers_takeover(self, monkeypatch):
+        screen, cfg = _build_screen(monkeypatch)
+        cfg.ui_profile = "touch_720"
+        monkeypatch.setattr(tk, "try_takeover", lambda *a, **kw: pytest.fail("touch_720 不应触发接管"))
+        assert screen.get_current_screen(max_retries=4) is False
+        assert screen.autotry_calls == 0
+        screen.change_to = MagicMock()
+        with pytest.raises(RuntimeError, match="无法切换到指定游戏界面"):
+            screen.wait_for_screen_change("main", max_recursion=0)
         screen.change_to.assert_not_called()

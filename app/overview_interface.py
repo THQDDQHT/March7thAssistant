@@ -4,6 +4,7 @@ import importlib.util
 import os
 
 from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QBoxLayout, QFileDialog, QGridLayout, QVBoxLayout, QWidget
 from qfluentwidgets import Action, FluentIcon as FIF, MenuAnimationType, RoundMenu, qconfig
 
@@ -24,6 +25,27 @@ NAVIGATION_ACTIONS = {"configure", "view_reason", "view_result", "view_run"}
 THEME_LINK = "setting:ui_theme"
 
 
+class OverviewContent(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.greeting = GreetingCard(self)
+        self.greeting.mascot.animation.valueChanged.connect(self._updateTopMargin)
+
+    def _updateTopMargin(self):
+        self.update(0, 0, self.width(), self.greeting.y())
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        mascot = self.greeting.mascot
+        if mascot.isHidden() or event.rect().top() >= self.greeting.y() or not mascot.drawsAboveCard():
+            return
+        # Qt 将子控件裁在横幅内。在页面的上边距接着画同一帧，点击区域仍属于横幅。
+        painter = QPainter(self)
+        painter.setClipRect(0, 0, self.width(), self.greeting.y())
+        painter.translate(mascot.mapTo(self, QPoint()))
+        mascot.paintArtwork(painter)
+
+
 class OverviewInterface(PageScrollArea):
     mascotClicked = Signal()  # 问候区的小人被点了一下，主窗口用来数长夜彩蛋的连点
 
@@ -34,14 +56,14 @@ class OverviewInterface(PageScrollArea):
         self._snapshot = None
         self._evernight = False
         self._wide = None
-        self.view = QWidget(self)
+        self.view = OverviewContent(self)
         self.view.setObjectName("view")
         self.setWidget(self.view)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setStyleSheet("#homeInterface, #view { background: transparent; border: none; }")
 
-        self.greeting = GreetingCard(self.view)
+        self.greeting = self.view.greeting
         self.powerCard = PowerCard(UiIcon.BATTERY_CHARGE, self.view)
         self.dailyCard = StatCard(UiIcon.CLIPBOARD_TASK, self.view)
         self.weeklyCard = StatCard(FIF.CALENDAR, self.view)
@@ -83,6 +105,7 @@ class OverviewInterface(PageScrollArea):
             card.linkActivated.connect(self._navigate)
         self.shortcutsCard.shortcutTriggered.connect(self._launchShortcut)
         self.shortcutsCard.editRequested.connect(self._editShortcuts)
+        self.planCard.orderRequested.connect(self._editOrder)
         # 绑定方法：页面销毁后 PySide 会自动断开这条全局信号。
         qconfig.themeChanged.connect(self._onThemeChanged)
         self._retranslateStatic()
@@ -113,8 +136,8 @@ class OverviewInterface(PageScrollArea):
     def playLogoHint(self, source="logo"):
         self.greeting.playLogoHint(source)
 
-    def dismissLogoHint(self):
-        self.greeting.dismissLogoHint()
+    def dismissLogoHint(self, *, keep_dizzy=False):
+        self.greeting.dismissLogoHint(keep_dizzy=keep_dizzy)
 
     # ---------- 显示 ----------
     def _retranslateStatic(self):
@@ -145,7 +168,8 @@ class OverviewInterface(PageScrollArea):
         self._renderDaily(snapshot.daily, now, "daily" in unavailable)
         self._renderWeekly(snapshot.weekly, "weekly" in unavailable)
         self._renderSchedule(snapshot.schedule, now, "schedule" in unavailable)
-        self.planCard.setItems(snapshot.plan, unavailable="plan" in unavailable, evernight=evernight)
+        self.planCard.setItems(snapshot.plan, unavailable="plan" in unavailable, evernight=evernight,
+                               orderable=snapshot.plan_orderable)
         self.lastRunCard.setRun(snapshot.last_run, now, unavailable="last_run" in unavailable, evernight=evernight)
         self.shortcutsCard.setShortcuts(snapshot.shortcuts, hidden=snapshot.shortcuts_hidden,
                                         unavailable="shortcuts" in unavailable,
@@ -257,6 +281,12 @@ class OverviewInterface(PageScrollArea):
         model = self.model
         if model is None:
             return
+        if button.id == "return_home":
+            model.return_home(button.target)
+            return
+        if button.id == "restore_result":
+            model.restore_result(button.target)
+            return
         if button.id in ("start_full", "continue"):
             model.start_full()
         elif button.id == "start_all":
@@ -298,6 +328,11 @@ class OverviewInterface(PageScrollArea):
             return
         from .overview.shortcut_dialog import ShortcutEditDialog
         if ShortcutEditDialog(self.window()).exec() and self.model is not None:
+            self.model.request_refresh()
+
+    def _editOrder(self):
+        from .overview.order_dialog import RunOrderDialog
+        if RunOrderDialog(self.window()).exec() and self.model is not None:
             self.model.request_refresh()
 
     def _showGreetingMenu(self, position):

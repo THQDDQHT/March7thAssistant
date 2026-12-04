@@ -1705,7 +1705,8 @@ class TestTodoPerAccount:
         env = Env(tmp_path)
         base = os.path.join(env.tmp_path, "rec")
         os.makedirs(base)
-        json.dump({"uid": UID_A, "seen_at": "2026-11-01 09:00:00"}, open(os.path.join(base, "current_account.json"), "w"))
+        with open(os.path.join(base, "current_account.json"), "w", encoding="utf-8") as fh:
+            json.dump({"uid": UID_A, "seen_at": "2026-11-01 09:00:00"}, fh)
         env.tools = mt.McpTools(root=env.tmp_path, record_base=base, auto=env.auto, screen=env.screen, game=env.game,
                                 observer=lambda grid: make_obs(), guard=gd.Guard((), mt.MCP_ALLOWED_KEYS), runs=env.runs,
                                 config_get=lambda key, default=None: env.config.get(key, default),

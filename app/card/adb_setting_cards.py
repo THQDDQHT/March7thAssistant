@@ -3,18 +3,22 @@
 import os
 import sys
 
-from PySide6.QtCore import QCoreApplication, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QRectF, QSignalBlocker, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QButtonGroup, QFileDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
-from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, ExpandSettingCard, FluentIcon as FIF, IconWidget,
-                            InfoBarIcon, LineEdit, PushButton, RadioButton, SettingCard)
+from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, ExpandSettingCard, FluentIcon as FIF,
+                            InfoBarIcon, LineEdit, PushButton, RadioButton, SettingCard, qconfig)
 from qfluentwidgets.components.settings.expand_setting_card import GroupSeparator
 
+from app.common.accent import is_evernight
 from app.common.signal_bus import signalBus
-from app.common.icon import UiIcon
+from app.common.icon import NoticeIcon, UiIcon
 from app.components.ascii_spin_box import AsciiSpinBox
+from app.overview.style import hint_gradient
 from app.tools import adb_service
 from module.config import cfg
 from module.game.adb_status import AdbRunStatus, read_adb_run_status
+from module.game_clients import DEFAULT_GAME_CLIENT, GAME_CLIENTS, find_game_client
 from module.game.adb_transport import AdbError
 from module.localization import tr
 from .messagebox_custom import MessageBoxEdit
@@ -60,12 +64,6 @@ def _caption(text="", parent=None):
     label.setWordWrap(True)
     label.setTextColor("#606060", "#d2d2d2")
     return label
-
-
-def _status_icon(parent=None):
-    icon = IconWidget(InfoBarIcon.INFORMATION, parent)
-    icon.setFixedSize(16, 16)
-    return icon
 
 
 class _PanelCard(ExpandSettingCard):
@@ -178,6 +176,34 @@ class _Row(QWidget):
     def addText(self, label):
         self.textLayout.addWidget(label)
         return label
+
+
+class _StatusRow(_Row):
+    def __init__(self, parent=None):
+        icon = NoticeIcon(InfoBarIcon.INFORMATION, parent)
+        super().__init__(parent, leading=icon)
+        self.icon = icon
+        self.setStatus(None)
+        qconfig.themeColorChanged.connect(self._refreshColor)
+
+    def setStatus(self, status):
+        self._symbol = _STATUS_ICONS.get(status, InfoBarIcon.INFORMATION)
+        self.icon.setIcon(self._symbol)
+        self._refreshColor()
+
+    def _refreshColor(self):
+        self.update()
+        self.icon.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._symbol == InfoBarIcon.INFORMATION and is_evernight():
+            rect = QRectF(self.rect())
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(hint_gradient(rect, True))
+            painter.drawRoundedRect(rect, 6, 6)
 
 
 def device_type_text(device_type):
@@ -452,6 +478,39 @@ class AdbDeviceCard(_PanelCard):
         return [row for row in self._rows if hasattr(row, "radio")]
 
 
+class AdbGameClientCard(SettingCard):
+    """设备上的游戏客户端。暂不支持的客户端显示为灰色，不能选。"""
+
+    def __init__(self, parent=None):
+        super().__init__(FIF.GAME, tr("游戏客户端"),
+                         tr("选设备上安装的那一个。云·星穹铁道不用下载游戏，但可能要排队，会用掉云游戏时长"), parent)
+        self.comboBox = ComboBox(self)
+        for client in GAME_CLIENTS:
+            text = tr(client.label) if client.available else tr("{name}（暂不支持）").format(name=tr(client.label))
+            self.comboBox.addItem(text, userData=client.id)
+            if not client.available:
+                self.comboBox.setItemEnabled(self.comboBox.count() - 1, False)
+        self.comboBox.setMinimumWidth(180)
+        self.setConfigValue(cfg.get_value("adb_game_client"))
+        self.hBoxLayout.addWidget(self.comboBox, 0, Qt.AlignmentFlag.AlignRight)
+        self.hBoxLayout.addSpacing(16)
+        self.comboBox.currentIndexChanged.connect(self._onIndexChanged)
+
+    def setConfigValue(self, value):
+        """按配置选中客户端。值无效或暂不支持时显示官服，等用户重新选择。"""
+        client = find_game_client(value or DEFAULT_GAME_CLIENT)
+        name = client.id if client is not None and client.available else DEFAULT_GAME_CLIENT
+        with QSignalBlocker(self.comboBox):
+            self.comboBox.setCurrentIndex(max(self.comboBox.findData(name), 0))
+
+    def _onIndexChanged(self, index):
+        client = find_game_client(self.comboBox.itemData(index))
+        if client is None or not client.available:
+            self.setConfigValue(cfg.get_value("adb_game_client"))
+            return
+        cfg.set_value("adb_game_client", client.id)
+
+
 class AdbEnvironmentCard(_PanelCard):
     """一键环境检查，逐项显示结果和下一步做法。"""
 
@@ -471,9 +530,7 @@ class AdbEnvironmentCard(_PanelCard):
 
         self.rows = {}
         for key, title in adb_service.check_titles().items():
-            icon = _status_icon(self.body)
-            row = _Row(self.body, leading=icon)
-            row.icon = icon
+            row = _StatusRow(self.body)
             row.title = row.addText(BodyLabel(title, row))
             row.detail = row.addText(_caption(tr("还没有检查"), row))
             row.guide = row.addText(BodyLabel("", row))
@@ -492,7 +549,7 @@ class AdbEnvironmentCard(_PanelCard):
             return
         self.results = {}
         for key, row in self.rows.items():
-            row.icon.setIcon(InfoBarIcon.INFORMATION)
+            row.setStatus(None)
             row.detail.setText(tr("正在检查…"))
             row.guide.hide()
         self._setRowVisible(self.rows["resolution"], False)
@@ -515,7 +572,7 @@ class AdbEnvironmentCard(_PanelCard):
         if row is None:
             return
         self.results[result.key] = result
-        row.icon.setIcon(_STATUS_ICONS.get(result.status, InfoBarIcon.INFORMATION))
+        row.setStatus(result.status)
         row.detail.setText(result.detail)
         row.guide.setText(result.guide)
         row.guide.setVisible(bool(result.guide))
@@ -642,9 +699,7 @@ class AdbStatusCard(_PanelCard):
             "error": tr("最近一次错误"),
         }
         for key, title in titles.items():
-            icon = _status_icon(self.body)
-            row = _Row(self.body, leading=icon)
-            row.icon = icon
+            row = _StatusRow(self.body)
             name = BodyLabel(title, row)
             name.setFixedWidth(150)
             row.hBoxLayout.insertWidget(1, name, 0, Qt.AlignmentFlag.AlignTop)
@@ -684,7 +739,7 @@ class AdbStatusCard(_PanelCard):
         self.setContent(summary)
         for name, (level, text, hint) in rows.items():
             row = self.rows[name]
-            row.icon.setIcon(_STATUS_ICONS.get(level, InfoBarIcon.INFORMATION))
+            row.setStatus(level)
             row.value.setText(text)
             row.hint.setText(hint)
             row.hint.setVisible(bool(hint))

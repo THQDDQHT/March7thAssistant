@@ -171,6 +171,27 @@ def switch_language(qtbot, window, language):
     assert localization.get_current_language() == language
 
 
+def test_language_title_fits_narrow_appearance_page(window, qtbot):
+    settings = window.settingInterface
+    window.stackedWidget.setAnimationEnabled(False)
+    window.switchTo(settings)
+    settings.showCategory('appearance')
+    page = settings.pages['appearance']
+    card = settings.languageCard
+    title = card.titleLabel
+    full_title = title.text()
+
+    page.setFixedWidth(460)
+    qtbot.waitUntil(lambda: page.view.width() == page.viewport().width())
+    assert title.width() < title.fontMetrics().horizontalAdvance(full_title)
+    assert title.toolTip() == full_title
+    assert card.rect().contains(card.comboBox.geometry())
+
+    page.setFixedWidth(1000)
+    qtbot.waitUntil(lambda: title.width() >= title.fontMetrics().horizontalAdvance(full_title))
+    assert title.text() == full_title and not title.toolTip()
+
+
 def test_github_token_is_the_last_update_source_card_and_edits_as_password(window, monkeypatch):
     from app.card.messagebox_custom import MessageBoxEdit
     from module.config import cfg
@@ -220,6 +241,9 @@ def test_actual_language_combo_keeps_settings_tab_scroll_and_expansion(window, q
             old.languageCard.comboBox.setCurrentIndex(old.languageCard.comboBox.findData(code))
             qtbot.waitUntil(lambda: window.settingInterface is not old, timeout=15000)
             qtbot.wait(10)
+            language = window.settingInterface.languageCard
+            assert language.titleLabel.text().split(' / ')[2] == '表示言語'
+            assert language.comboBox.itemText(language.comboBox.findData('ja_JP')) == '日本語'
             assert window.stackedWidget.currentWidget() is window.settingInterface
             assert window.settingInterface.currentCategory() == 'game'
             assert window.settingInterface.pages["game"].verticalScrollBar().value() == 80
@@ -385,7 +409,7 @@ def test_failed_state_restore_does_not_remove_old_settings(window, qtbot, monkey
     qtbot.waitUntil(lambda: warning.called, timeout=15000)
     assert window.settingInterface is old
     assert window.stackedWidget.currentWidget() is old
-    assert window.stackedWidget.count() == 9
+    assert window.stackedWidget.count() == 10
     assert localization.get_current_language() == 'zh_CN'
     assert QApplication.overrideCursor() is None
 
@@ -398,8 +422,8 @@ def persisted_language(window, monkeypatch):
     return cfg
 
 
-@pytest.mark.parametrize('previous_setting', ['zh_CN', 'auto'])
-@pytest.mark.parametrize('failure_stage', ['constructor', 'restore'])
+# 原先的语言设置和出错位置互不影响，两两组合会多建两次主窗口；各取值覆盖一次即可。
+@pytest.mark.parametrize('previous_setting, failure_stage', [('zh_CN', 'constructor'), ('auto', 'restore')])
 def test_failed_combo_change_restores_saved_preference_and_retries(
         window, persisted_language, qtbot, monkeypatch, previous_setting, failure_stage):
     from app import main_window as module
@@ -428,7 +452,7 @@ def test_failed_combo_change_restores_saved_preference_and_retries(
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert window.settingInterface is old
         assert window.stackedWidget.currentWidget() is old
-        assert window.stackedWidget.count() == 9
+        assert window.stackedWidget.count() == 10
         assert len(window.findChildren(module.SettingInterface)) == 1
         assert localization.get_current_language() == 'zh_CN'
         assert cfg.ui_language_now == 'zh_CN'
@@ -501,7 +525,7 @@ def test_config_reload_failure_disposes_unused_settings(window, monkeypatch, fai
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert window.settingInterface is old
         assert window.stackedWidget.currentWidget() is old
-        assert window.stackedWidget.count() == 9
+        assert window.stackedWidget.count() == 10
         assert len(window.findChildren(module.SettingInterface)) == 1
     assert warning.call_count == 2
 
@@ -676,43 +700,50 @@ def test_generated_workflow_status_retranslates_snapshot_and_preserves_custom_na
     assert log_page.view().title == localization.tr('完整运行')
 
 
-@pytest.mark.parametrize('page_name,label_name', [
-    ('toolsInterface', 'toolsLabel'), ('helpInterface', 'titleLabel'),
-    ('warpInterface', 'titleLabel'), ('workflowInterface', 'titleLabel'),
-])
-def test_deferred_language_refresh_resizes_visible_page_title(window, qtbot, page_name, label_name):
+def test_deferred_language_refresh_resizes_visible_page_title(window, qtbot):
+    """设置页被任务占用时切换语言会延后刷新，刷新时正在显示的页面标题要按新文字重新排版。
+
+    四个页面共用一个主窗口，每页切两次语言，其中都有一次中文换英文（文字明显变宽）。
+    """
     class Worker(QThread):
         def run(self):
             self.exec()
 
     window.stackedWidget.setAnimationEnabled(False)
-    page = getattr(window, page_name)
-    label = getattr(page, label_name)
-    window.switchTo(page)
-    qtbot.wait(20)
-    for language in ('en_US', 'ja_JP', 'zh_CN', 'ja_JP'):
-        window.switchTo(window.settingInterface)
-        old = window.settingInterface
-        worker = Worker(old)
-        worker.start()
-        try:
-            qtbot.waitUntil(worker.isRunning)
-            old.languageCard.comboBox.setCurrentIndex(old.languageCard.comboBox.findData(language))
-            qtbot.wait(120)
-            assert window.settingInterface is old
-            # 等待期间导航是受支持的行为；刷新发生时页面已经可见。
-            window.switchTo(page)
-            qtbot.wait(20)
-        finally:
-            worker.quit()
-            assert worker.wait(3000)
-        qtbot.waitUntil(lambda: window.settingInterface is not old, timeout=15000)
+    for page_name, label_name, languages in (
+        ('toolsInterface', 'toolsLabel', ('en_US', 'ja_JP')),
+        ('helpInterface', 'titleLabel', ('zh_CN', 'ja_JP')),
+        ('warpInterface', 'titleLabel', ('zh_CN', 'en_US')),
+        ('workflowInterface', 'titleLabel', ('zh_CN', 'en_US')),
+    ):
+        page = getattr(window, page_name)
+        label = getattr(page, label_name)
+        window.switchTo(page)
         qtbot.wait(20)
-        assert window.stackedWidget.currentWidget() is page
-        assert label.isVisible()
-        if page is window.helpInterface:
-            assert label.text() == localization.tr('帮助')
-            assert page.currentPage().doc.language == language
-        else:
-            assert label.width() >= label.sizeHint().width()
-            assert label.height() >= label.sizeHint().height()
+        for language in languages:
+            case = f'{page_name} → {language}'
+            window.switchTo(window.settingInterface)
+            old = window.settingInterface
+            worker = Worker(old)
+            worker.start()
+            try:
+                qtbot.waitUntil(worker.isRunning)
+                old.languageCard.comboBox.setCurrentIndex(old.languageCard.comboBox.findData(language))
+                qtbot.wait(120)
+                assert window.settingInterface is old, case
+                # 等待期间导航是受支持的行为；刷新发生时页面已经可见。
+                window.switchTo(page)
+                qtbot.wait(20)
+            finally:
+                worker.quit()
+                assert worker.wait(3000)
+            qtbot.waitUntil(lambda: window.settingInterface is not old, timeout=15000)
+            qtbot.wait(20)
+            assert window.stackedWidget.currentWidget() is page, case
+            assert label.isVisible(), case
+            if page is window.helpInterface:
+                assert label.text() == localization.tr('帮助'), case
+                assert page.currentPage().doc.language == language, case
+            else:
+                assert label.width() >= label.sizeHint().width(), case
+                assert label.height() >= label.sizeHint().height(), case

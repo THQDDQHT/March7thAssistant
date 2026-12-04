@@ -23,8 +23,9 @@ PAGES = (
     Page("run_mode", "运行方式", "setting", "FIF.CONNECT", "", (
         Group("header", "运行方式"),
         Group("local", "本地客户端"),
-        Group("cloud", "云·星穹铁道"),
         Group("adb", "安卓设备"),
+        # 安卓设备选了云·星穹铁道时，这一组接在安卓设备下面，只显示云 App 也用的几项。
+        Group("cloud", "云·星穹铁道"),
     )),
     Page("game", "游戏与启动", "setting", "FIF.GAME", "", (
         Group("launch", "启动游戏"),
@@ -111,6 +112,15 @@ PAGES = (
         Group("monthly", "每月兑换"),
         Group("materials", "资产处理"),
         Group("relics", "遗器清理", True),
+    )),
+    Page("kitchen", "欢闹厨房", "special", "UiIcon.FOOD", "限时", (
+        Group("header", "领奖进度"),
+    )),
+    Page("unknowable", "模拟宇宙·不可知域", "special", "UiIcon.WAND", "常驻", (
+        Group("header", "领奖进度"),
+        Group("mode", "玩法与队伍"),
+        Group("fractal", "分形档案"),
+        Group("recovery", "时限与恢复", True),
     )),
     Page("run", "运行", "page", "FIF.PLAY", "", (
         Group("schedule", "定时计划"),

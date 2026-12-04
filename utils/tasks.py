@@ -31,6 +31,8 @@ AVAILABLE_TASKS = {
     "currencywarstemp": "货币战争中途接管",
     "divergentloop": "差分宇宙循环",
     "divergenttemp": "差分宇宙中途接管",
+    "unknowable": "模拟宇宙·不可知域",
+    "unknowabletemp": "不可知域中途接管",
     "universe_gui": "模拟宇宙原生界面",
     "fight_gui": "锄大地原生界面",
     "universe_update": "模拟宇宙更新",
@@ -41,9 +43,12 @@ AVAILABLE_TASKS = {
     "redemption": "兑换码",
     "screen_test": "界面可切换性测试",
     "character_export": "角色面板导出",
+    "kitchen": "欢闹厨房",
 }
 
-CLI_ONLY_TASKS = {"adb_check": "ADB 自检"}
+CLI_ONLY_TASKS = {
+    "adb_check": "ADB 自检",
+}
 
 TOUCH_ROUTINE_TASKS = frozenset({"main", "routine", "daily", "power", "screen_test", "game"})
 HOST_TASKS = frozenset({"app_update", "notify"})
@@ -56,6 +61,12 @@ def task_is_supported(task_id, config=None):
     backend = get_control_backend(config)
     if task_id == "adb_check":
         return backend == "adb"
+    if task_id in ("unknowable", "unknowabletemp"):
+        import sys
+        return (get_ui_profile(config).name == "pc_1080"
+                and (backend == "cloud" or sys.platform == "win32" and backend == "local"))
+    if task_id == "kitchen":
+        return backend in {"local", "cloud"} and get_ui_profile(config).name != "touch_720"
     if task_id == "app_update":
         from utils.desktop_twin import in_desktop_twin
 
@@ -107,6 +118,8 @@ PAUSABLE_TASKS = frozenset({
     "divergent",
     "divergentloop",
     "divergenttemp",
+    "unknowable",
+    "unknowabletemp",
     "fight",
     "universe",
     "forgottenhall",
@@ -115,6 +128,7 @@ PAUSABLE_TASKS = frozenset({
     "redemption",
     "screen_test",
     "character_export",
+    "kitchen",
 })
 
 

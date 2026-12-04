@@ -1,12 +1,19 @@
 package top.m7a.ui
 
 import android.content.Intent
+import top.m7a.BuildConfig
+import top.m7a.CloudStage
+import top.m7a.GameClient
 import top.m7a.GameState
 import top.m7a.LogCategory
 import top.m7a.LogEntry
 import top.m7a.LogLevel
 import top.m7a.PermissionState
 import top.m7a.Privilege
+import top.m7a.ReportEntry
+import top.m7a.ReportProblem
+import top.m7a.ReportState
+import top.m7a.RunRecord
 import top.m7a.ServiceState
 import top.m7a.StepResult
 import top.m7a.StepStatus
@@ -14,14 +21,18 @@ import top.m7a.TaskConfig
 import top.m7a.TaskId
 import top.m7a.TaskPhase
 import top.m7a.TaskState
+import top.m7a.environmentLine
 import top.m7a.finished
 import top.m7a.onStepEvent
 import top.m7a.plannedSteps
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 /**
  * 调试构建里用模拟数据看各个状态下的界面，不启动任务：
  * adb shell am start -n top.m7a/.MainActivity --es demo running --es tab LOGS --es page STATUS
  * demo 取下面的场景名，其余值当作错误码；task 取一个 TaskId，默认 ROUTINE；tab 取 Tab，page 取 SubPage，theme 取 ThemeMode。
+ * report 取反馈页的上报状态：sending、sent、sent-skipped、done、history，或 failed-network、failed-limit 这样的失败原因。
  */
 internal fun demoFrom(intent: Intent): Demo? {
     val name = intent.getStringExtra("demo") ?: return null
@@ -29,16 +40,30 @@ internal fun demoFrom(intent: Intent): Demo? {
     // 演示用周一，历战余响不会因为开始日期被跳过；兑换码任务带几个示例兑换码。
     val config = if (task == TaskId.REDEEM) TaskConfig(redemptionCodes = DEMO_CODES, usedCodes = listOf("OLDCODE1")) else TaskConfig()
     val planned = plannedSteps(task, config, 1)
-    val ready = TaskState(permission = PermissionState.READY, task = task, config = config)
+    val ready = TaskState(permission = PermissionState.READY, task = task, config = config, installedClients = setOf(GameClient.CN))
     val live = ready.copy(service = ServiceState.CONNECTED, displayId = 65, gameDisplayId = 65, game = GameState.STARTING)
+    // 云·星穹铁道的场景：设置页多出三项，首页显示排队进度。
+    val cloud = config.copy(gameClient = GameClient.CLOUD)
     val state = when (name) {
         "ready" -> ready
+        "checking" -> ready.copy(privilege = Privilege.ROOT, permission = PermissionState.CHECKING)
+        "recovering" -> ready.copy(service = ServiceState.RECOVERING)
         "install" -> ready.copy(permission = PermissionState.NOT_INSTALLED)
         "start" -> ready.copy(permission = PermissionState.NOT_RUNNING)
         "grant" -> ready.copy(permission = PermissionState.NOT_AUTHORIZED)
+        "android17-shizuku" -> ready.copy(permission = PermissionState.NOT_RUNNING, shizukuAndroid17Warning = true)
         "root" -> ready.copy(privilege = Privilege.ROOT, permission = PermissionState.NOT_AUTHORIZED)
         "root-unchecked" -> ready.copy(privilege = Privilege.ROOT, permission = PermissionState.NOT_CHECKED)
         "idle" -> ready.copy(config = TaskConfig(powerEnable = false, rewardEnable = false, dailyEnable = false))
+        "cloud" -> ready.copy(config = cloud, installedClients = setOf(GameClient.CN, GameClient.CLOUD))
+        "cloud-launching" -> live.copy(phase = TaskPhase.WAITING_FOR_GAME, config = cloud, steps = planned, cloudStage = CloudStage.LOBBY)
+        "cloud-queue" -> live.copy(
+            phase = TaskPhase.WAITING_FOR_GAME, config = cloud, steps = planned,
+            cloudStage = CloudStage.QUEUE, cloudProgress = "预计等待时间，10～20分钟",
+        )
+        "game_client_other" -> ready.copy(
+            phase = TaskPhase.FAILED, errorCode = name, steps = planned, installedClients = setOf(GameClient.CLOUD),
+        )
         "preparing" -> ready.copy(phase = TaskPhase.PREPARING, service = ServiceState.STARTING, steps = planned)
         "launching" -> live.copy(phase = TaskPhase.WAITING_FOR_GAME, steps = planned)
         "flashing" -> live.copy(phase = TaskPhase.WAITING_FOR_GAME, game = GameState.FLASHING, gameDisplayId = 0, steps = planned)
@@ -56,20 +81,68 @@ internal fun demoFrom(intent: Intent): Demo? {
         else -> ready.copy(phase = TaskPhase.FAILED, errorCode = name, steps = planned)
     }
     val logs = when {
-        name in setOf("ready", "install", "start", "grant", "root", "root-unchecked", "idle") -> emptyList()
+        name in setOf("ready", "install", "start", "grant", "android17-shizuku", "root", "root-unchecked", "idle", "cloud") -> emptyList()
         state.phase == TaskPhase.FAILED ->
             SAMPLE + FAILURE + sample("21:47:10", "本轮结束：${state.errorCode}", LogLevel.ERROR, LogCategory.APP)
         state.phase == TaskPhase.SUCCEEDED ->
             SAMPLE + sample("21:47:02", "本轮结束：success", category = LogCategory.APP)
         else -> SAMPLE + sample("21:47:02", "ADB 看门狗 frames_resumed", category = LogCategory.DEVICE)
     }
+    // 有日志的场景带一份本轮概况，日志页顶部和反馈页都读它。
+    val started = LocalDateTime.of(2026, 12, 4, 21, 44, 13).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    val record = RunRecord(
+        "demo", task, state.privilege, state.config.gameClient, started, BuildConfig.VERSION_NAME,
+        environmentLine(BuildConfig.VERSION_NAME, "Redmi Note 7", "17", 37, state.privilege, "官服"),
+        finishedAt = started + 177_000,
+        result = when (state.phase) {
+            TaskPhase.SUCCEEDED -> "success"
+            TaskPhase.STOPPED -> "stopped"
+            TaskPhase.FAILED -> state.errorCode
+            else -> null
+        },
+        steps = state.steps,
+    ).takeIf { logs.isNotEmpty() }
+    val (report, reportHistory) = demoReport(intent.getStringExtra("report"), task)
     return Demo(
         state, logs,
         Tab.entries.firstOrNull { it.name == intent.getStringExtra("tab") } ?: Tab.HOME,
-        SubPage.entries.firstOrNull { it.name == intent.getStringExtra("page") },
+        SubPage.entries.firstOrNull { it.name == intent.getStringExtra("page") }
+            ?: SubPage.GUIDE.takeIf { name == "android17-shizuku" },
         ThemeMode.entries.firstOrNull { it.name == intent.getStringExtra("theme") },
         demoInstalledVersion(intent.getStringExtra("update") ?: "idle"),
+        sdk = 37.takeIf { name == "android17-shizuku" },
+        release = "17".takeIf { name == "android17-shizuku" },
+        record = record,
+        report = report,
+        reportHistory = reportHistory,
     )
+}
+
+/** 调试构建联调本机服务端：--es report_server http://127.0.0.1:8765/telemetry，配合 adb reverse。 */
+internal fun reportServerFrom(intent: Intent): String? = intent.getStringExtra("report_server")
+
+private fun LocalDateTime.toMillis() = atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+/** 反馈页的上报状态和上报记录。演示的这一轮 id 是 demo。 */
+private fun demoReport(name: String?, task: TaskId): Pair<ReportState?, List<ReportEntry>> {
+    val older = listOf(
+        ReportEntry("Q2M8-7HZR", "old-1", TaskId.POWER, LocalDateTime.of(2026, 12, 2, 20, 31).toMillis()),
+        ReportEntry("D4KP-1XWN", "old-2", TaskId.ROUTINE, LocalDateTime.of(2026, 11, 30, 9, 5).toMillis()),
+    )
+    val sent = ReportEntry("A7K3-F9QX", "demo", task, LocalDateTime.of(2026, 12, 4, 21, 48).toMillis())
+    return when (name) {
+        null -> null to emptyList()
+        "sending" -> ReportState.Sending("demo", 1, 3) to older
+        "sent" -> ReportState.Sent("demo", sent.code, framesSkipped = false) to listOf(sent) + older
+        "sent-skipped" -> ReportState.Sent("demo", sent.code, framesSkipped = true) to listOf(sent) + older
+        "done" -> null to listOf(sent) + older
+        "history" -> null to older
+        else -> {
+            val problem = ReportProblem.entries.firstOrNull { "failed-${it.name.lowercase()}" == name } ?: ReportProblem.OTHER
+            val wait = (3 * 3600L).takeIf { problem == ReportProblem.LIMIT }
+            ReportState.Failed("demo", problem, wait, "HTTP 502".takeIf { problem == ReportProblem.OTHER }) to older
+        }
+    }
 }
 
 private val MID_RUN_ERRORS = setOf("device_asleep", "runtime_error")

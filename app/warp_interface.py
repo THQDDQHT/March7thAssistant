@@ -3,7 +3,7 @@
 from PySide6.QtCore import QPoint
 from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import (Action, DropDownPushButton, FluentIcon as FIF, IndeterminateProgressRing, InfoBar,
+from qfluentwidgets import (Action, DropDownPushButton, FluentIcon as FIF, IndeterminateProgressRing,
                             InfoBarPosition, MenuAnimationType, MessageBox, PrimarySplitPushButton, RoundMenu,
                             TitleLabel, ToolButton, qconfig)
 
@@ -11,6 +11,7 @@ from app.common.design_tokens import PAGE_MARGIN
 from app.common.icon import UiIcon
 from app.common.mascot import Mascot
 from app.components.mascot_dialog import add_mascot
+from app.components.notice_bar import InfoBar
 from app.content.gacha_dialogs import clear_dialog, export_dialog, import_dialog
 from app.content.gacha_update import GachaUpdater
 from app.gacha import style
@@ -79,6 +80,7 @@ class WarpInterface(QWidget):
         self.emptyState.importRequested.connect(self.importRecords)
         self.dashboard = Dashboard(self)
         self.dashboard.openDetails.connect(lambda: self.setMode("details"))
+        self.dashboard.refetchRequested.connect(lambda: self.startUpdate("full"))
         self.detail = DetailView(self)
         self.detail.back.connect(lambda: self.setMode("stats"))
         self.stack = QStackedWidget(self)
@@ -190,7 +192,7 @@ class WarpInterface(QWidget):
             self.detail.setData(summary.pools, key)
             self.stack.setCurrentWidget(self.detail)
         else:
-            self.dashboard.setStats(summary.pools[key])
+            self.dashboard.setStats(summary.pools[key], refetch=self.updater.available and not self.updater.running)
             self.stack.setCurrentWidget(self.dashboard)
 
     def _renderIssues(self, issues):

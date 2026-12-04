@@ -3,9 +3,39 @@ package top.m7a.ui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import top.m7a.GameClient
 import top.m7a.R
 
 class ErrorInfoTest {
+    @Test
+    fun android17AdviceIsLimitedToShizukuConnectionFailures() {
+        for (code in listOf("service_start", "permission_unavailable", "shizuku_unsupported")) {
+            assertEquals(R.string.shizuku_android17_advice, errorInfo(code, shizukuAndroid17Warning = true)!!.additionalAdvice)
+            assertNull(errorInfo(code, shizukuAndroid17Warning = false)!!.additionalAdvice)
+        }
+        assertNull(errorInfo("root_unavailable", shizukuAndroid17Warning = true)!!.additionalAdvice)
+    }
+
+    @Test
+    fun cloudErrorsPointToSettingsOrTheLog() {
+        for (code in listOf("cloud_time_exhausted", "cloud_paid_time_disabled", "cloud_queue_timeout", "cloud_mobile_data_disabled")) {
+            assertEquals(code, ErrorFix.SETTINGS, errorInfo(code)!!.fix)
+        }
+        for (code in listOf("cloud_app_start_timeout", "cloud_time_unreadable", "cloud_app_input_unconfirmed")) {
+            val info = errorInfo(code)!!
+            assertEquals(code, R.string.error_cloud_start_title, info.title)
+            assertEquals(code, ErrorFix.LOGS, info.fix)
+        }
+    }
+
+    @Test
+    fun missingGameAdviceFollowsTheSelectedClient() {
+        assertEquals(R.string.error_game_advice, errorInfo("game_not_installed")!!.advice)
+        assertEquals(R.string.error_game_cloud_advice, errorInfo("game_not_installed", client = GameClient.CLOUD)!!.advice)
+        assertEquals(ErrorFix.SETTINGS, errorInfo("game_not_installed")!!.fix)
+        assertEquals(ErrorFix.SWITCH_CLIENT, errorInfo("game_client_other")!!.fix)
+    }
+
     @Test
     fun displayFailuresExplainWhichStageFailedAndOpenTheLog() {
         for ((code, title, advice) in listOf(

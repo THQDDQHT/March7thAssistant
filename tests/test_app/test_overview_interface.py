@@ -2,14 +2,17 @@
 from dataclasses import replace
 from unittest.mock import Mock, call
 
+import numpy as np
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QBoxLayout, QWidget
-from qfluentwidgets import Theme, qconfig, setTheme
+from qfluentwidgets import InfoBadge, Theme, qconfig, setTheme
 from shiboken6 import isValid
 
 from app import overview_interface as ui
 from app.overview import greeting
+from app.overview.style import PLAN_TONES, tone
 from module.localization import tr
 from module.overview.samples import sample_snapshot
 from module.overview.types import Button
@@ -43,11 +46,46 @@ def test_sample_renders(page, state, theme):
         QApplication.processEvents()
         assert page.greeting._mode() == theme and page.greeting.pill.text() == snapshot.greeting.badge
         assert page.greeting.titleLabel.fullText() == snapshot.greeting.title
+        rows = page.planCard.rows
+        assert len({row.pill.geometry().left() for row in rows}) == 1
+        widest = max(row.pill.sizeHint().width() for row in rows)
+        assert all(row.pill.width() == widest for row in rows)
+        if state == "completed":
+            pill = next(row.pill for row in rows if row.item.id == "power")
+            assert page.greeting.pill.text() == pill.text() == "今日已完成"
+            assert pill.toolTip() == pill.accessibleName() == "今日已完成，将再次执行"
+            weekly = next(row.pill for row in page.planCard.rows if row.item.id == "echo")
+            assert weekly.text() == "本周已完成" and not weekly.toolTip()
+            daily = next(row.pill for row in page.planCard.rows if row.item.id == "support")
+            assert daily.text() == "今日已完成" and not daily.toolTip()
+            assert daily.geometry() == weekly.geometry() == pill.geometry()
+            assert "↻" in page.planCard.subtitleLabel.fullText()
+            assert pill.grab().toImage() == daily.grab().toImage()
+            repeat_badge = pill.parentWidget().findChild(InfoBadge)
+            pending_background, pending_foreground = tone(PLAN_TONES["pending"], theme == "evernight")
+            background = repeat_badge.lightBackgroundColor if theme == "light" else repeat_badge.darkBackgroundColor
+            assert background == pending_background
+            foreground = repeat_badge.palette().color(repeat_badge.foregroundRole())
+            assert foreground == (QColor("black") if theme == "light" else pending_foreground)
+            for row in rows:
+                badge = row.findChild(InfoBadge)
+                if row.item.status == "done_repeat":
+                    assert badge.isVisible() and badge.text() == "↻"
+                    assert badge.geometry().contains(row.pill.geometry().topRight())
+                    assert badge.y() < row.pill.y() and badge.geometry().right() > row.pill.geometry().right()
+                    assert row.rect().contains(badge.geometry())
+                    assert not badge.geometry().intersects(row.chevron.geometry())
+                else:
+                    assert badge is None
         assert page.greeting.phaseBox.isVisible() == (state == "running")
         assert page.greeting.mascot.pose().value == snapshot.greeting.mascot
         art = page.greeting.mascot.imageRect()  # 压到底和弹起时都不会被裁掉
         assert art.width() * (1 + greeting.SQUASH_WIDTH) <= page.greeting.mascot.width()
-        assert art.height() * (1 + greeting.SQUASH_HEIGHT * greeting.STRETCH) < page.greeting.height() - 1
+        mascot = page.greeting.mascot
+        mascot._squash = -greeting.STRETCH
+        floor = mascot.mapTo(page.view, art.bottomLeft()).y() + 1
+        assert round(art.height() * mascot._scale()[1]) <= floor
+        mascot._squash = 0
         button = page.greeting.themeButton  # 只在长夜主题下出现，放在状态胶囊那一行、小人左边
         assert button.isVisible() == (theme == "evernight")
         if button.isVisible():
@@ -59,6 +97,82 @@ def test_sample_renders(page, state, theme):
         assert image.width() >= 900 and image.height() >= page.greeting.height() and not image.isNull()
     finally:
         setTheme(previous, save=False)
+
+
+@pytest.mark.parametrize("width", [760, 1060])
+@pytest.mark.parametrize("night", [False, True])
+def test_overview_figures_share_pose_height_and_touch_card_bottom(page, width, night):
+    page.resize(width, 740)
+    page.setEvernightMode(night)
+    card = page.greeting
+    mascot = card.mascot
+
+    def assert_shoes_touch_floor():
+        QApplication.processEvents()
+        art = mascot.imageRect().translated(mascot.pos())
+        assert art.bottom() == card.rect().bottom()
+        # 直接验绘制出来的鞋底；坐姿只看两只鞋，避开桌脚和椅轮。
+        dpr = mascot.devicePixelRatioF()
+        image = QImage((card.size().toSizeF() * dpr).toSize(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(dpr)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.translate(mascot.pos())
+        mascot.paintArtwork(painter)
+        painter.end()
+        left, right = 0, 1
+        if mascot.pose() == greeting.Mascot.TYPING:
+            left, right = (0.51, 0.68) if night else (0.37, 0.63)
+        xs = range(round((art.left() + left * art.width()) * dpr),
+                   round((art.left() + right * art.width()) * dpr))
+        assert sum(image.pixelColor(x, image.height() - 1).alpha() >= 128 for x in xs) >= 3, mascot.pose()
+
+        if mascot._squash == 0:
+            # 从静止画面的发色轮廓取发顶，撑伞和眩晕时避开伞面和星星。
+            rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+            pixels = np.frombuffer(rgba.bits(), dtype=np.uint8).reshape(rgba.height(), rgba.width(), 4)
+            region = pixels[round(art.top() * dpr):, round(art.left() * dpr):round((art.right() + 1) * dpr)]
+            h, w = region.shape[:2]
+            if night and mascot.pose() == greeting.Mascot.WAVE:
+                x1, x2, y1, y2 = 0.37, 0.49, 0.15, 0.23
+            elif mascot.pose() == greeting.Mascot.DIZZY:
+                x1, x2, y1, y2 = 0.43, 0.55, 0.07, 0.14
+            else:
+                x1, x2, y1, y2 = 0.30, 0.65, 0, 0.15
+            sample = region[round(h * y1):round(h * y2), round(w * x1):round(w * x2)]
+            r, g, b, alpha = sample.astype(int).transpose(2, 0, 1)
+            hair = (alpha >= 128) & (r >= 148) & (g >= 75) & (b >= 95) & (r > g + 9) & (b > g + 3) & (r > b + 5)
+            crown = np.flatnonzero(hair.sum(axis=1) >= 3)[0] + round(h * y1)
+            reference = 243 if mascot.pose() == greeting.Mascot.TYPING else 232
+            assert h - 1 - crown == pytest.approx(reference * dpr / 1.5, abs=2)
+
+    for state in ("ready", "setup", "completed", "failed", "stopped", "running"):
+        page.render(sample_snapshot(state))
+        for squash in (1, -greeting.STRETCH, 0):
+            mascot._squash = squash
+            assert_shoes_touch_floor()
+    if not night:
+        page.playLogoHint("mascot")
+        assert_shoes_touch_floor()
+        page.dismissLogoHint()
+        assert_shoes_touch_floor()
+
+    failed = sample_snapshot("failed")
+    page.render(replace(failed, greeting=replace(failed.greeting, description="第一行\n第二行\n第三行")))
+    assert_shoes_touch_floor()
+
+
+@pytest.mark.parametrize("width", [760, 1060])
+def test_result_actions_place_home_next_to_primary_button(page, width):
+    page.resize(width, 740)
+    for state in ("completed", "failed", "stopped"):
+        page.render(sample_snapshot(state))
+        QApplication.processEvents()
+        primary, home, *others = page.greeting._buttons
+        assert home.text() == tr("返回首页") and not home.icon().isNull()
+        assert primary.geometry().left() == 0
+        assert home.x() - (primary.x() + primary.width()) == page.greeting.buttonLayout.spacing()
+        assert all(b.x() > home.geometry().right() for b in others)
 
 
 @pytest.mark.parametrize("save_fails", [False, True])
@@ -106,7 +220,9 @@ def test_greeting_buttons_dispatch(page, state):
         page.model.reset_mock()
         page.window().navigate.reset_mock()
         widget.click()
-        if action.id in methods:
+        if action.id == "return_home":
+            assert page.model.method_calls == [call.return_home(action.target)]
+        elif action.id in methods:
             args = (action.target,) if action.id in ("start_task", "retry_step") else ()
             assert page.model.method_calls == [getattr(call, methods[action.id])(*args), call.request_refresh()]
         else:
@@ -188,7 +304,7 @@ def test_fold_and_breakpoint(page, qtbot):
     snapshot = sample_snapshot("ready")
     page.render(snapshot)
     card = page.planCard
-    active = [item for item in snapshot.plan if item.status not in ("disabled", "unsupported")]
+    active = [item for item in snapshot.plan if item.status not in ("disabled", "unsupported", "suspended")]
     assert 0 < len(active) < len(snapshot.plan)
     assert [row.item for row in card.rows] == active
     card.foldLink.click()
@@ -302,6 +418,43 @@ def test_mascot_squash_follows_android(page, monkeypatch, qtbot):
     assert mascot._scale() == (1, 1)
 
 
+@pytest.mark.parametrize("lines", [1, 4, 11])
+def test_umbrella_keeps_standing_height_and_bounces_from_its_shoes(page, monkeypatch, qtbot, lines):
+    monkeypatch.setattr(greeting, "animations_enabled", lambda: True)
+    page.setEvernightMode(True)
+    snapshot = sample_snapshot("completed")
+    description = "\n".join([snapshot.greeting.description] * lines)
+    page.render(replace(snapshot, greeting=replace(snapshot.greeting, description=description)))
+    QApplication.processEvents()
+    card = page.greeting
+    mascot = card.mascot
+    art = mascot.imageRect()
+    assert art.bottom() == mascot.rect().bottom()
+    assert art.height() <= card.height()
+    # 原图发顶到鞋底跨 417 行；说明换行后仍使用相同身高。
+    assert art.height() * 417 / 507 == pytest.approx(232 / 1.5, abs=1)
+    source = QImage(greeting.mascot_path(greeting.Mascot.WAVE, evernight=True, overview=True))
+    assert art.width() / art.height() == pytest.approx(source.width() / source.height(), abs=0.015)
+    assert card.themeButton.geometry().right() < mascot.geometry().left()
+
+    margin = QRect(mascot.mapTo(page.view, QPoint()).x(), 0, mascot.width(), card.y())
+    original = page.view.grab(margin).toImage()
+
+    qtbot.mouseClick(mascot, Qt.MouseButton.LeftButton)
+    mascot.animation.pause()
+    for elapsed in (70, 194, 319, greeting.BOUNCE_MS):
+        mascot.animation.setCurrentTime(elapsed)
+        sx, sy = mascot._scale()
+        assert round(art.width() * sx) <= mascot.width()
+        overflow = (mascot._drawSize().height() * sy - card.height()) * mascot.devicePixelRatioF()
+        # 伞尖在半透明边缘只越过不足一个物理像素时，取样取决于平台光栅化。
+        if abs(overflow) >= 1 or elapsed == greeting.BOUNCE_MS:
+            assert (page.view.grab(margin).toImage() != original) == (overflow >= 1)
+        if elapsed == 194:
+            assert sy == pytest.approx(1.082, abs=0.001)
+    assert mascot._scale() == (1, 1)
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_edit_link_refreshes_only_after_save(page, monkeypatch, accepted):
     from app.overview import shortcut_dialog
@@ -313,3 +466,24 @@ def test_edit_link_refreshes_only_after_save(page, monkeypatch, accepted):
     page.shortcutsCard.editLink.click()
     dialog.assert_called_once_with(page.window())
     assert page.model.request_refresh.call_count == int(accepted)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_order_link_refreshes_only_after_save(page, monkeypatch, accepted):
+    from app.overview import order_dialog
+    dialog = Mock()
+    dialog.return_value.exec.return_value = accepted
+    monkeypatch.setattr(order_dialog, "RunOrderDialog", dialog)
+    page.render(sample_snapshot("ready"))
+    assert page.planCard.orderLink.isVisible() and page.planCard.orderLink.text() == tr("调整顺序")
+    page.planCard.orderLink.click()
+    dialog.assert_called_once_with(page.window())
+    assert page.model.request_refresh.call_count == int(accepted)
+
+
+def test_order_link_is_hidden_for_touch_or_an_unreadable_plan(page):
+    snapshot = sample_snapshot("ready")
+    page.render(replace(snapshot, plan_orderable=False))
+    assert not page.planCard.orderLink.isVisible()
+    page.render(replace(snapshot, unavailable=("plan",)))
+    assert not page.planCard.orderLink.isVisible()

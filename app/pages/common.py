@@ -5,21 +5,16 @@ from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import (BodyLabel, CaptionLabel, CardWidget, ExpandSettingCard, FluentIcon, IconWidget,
-                            InfoBarIcon, StrongBodyLabel, SwitchButton, isDarkTheme, qconfig)
+                            InfoBarIcon, SettingCard, StrongBodyLabel, SwitchButton, isDarkTheme)
 
-from app.common import design_tokens as tokens
-from app.common.icon import BrandIcon, UiIcon
-from app.overview.style import accent, text_color, tone, with_alpha
+from app.common.accent import is_evernight
+from app.common.icon import BrandIcon, NoticeIcon, UiIcon
+from app.overview.style import PLAN_TONES, accent, notice_colors, text_color, with_alpha
 from app.overview.widgets import ElidedLabel, LinkButton, MeterBar
 from module.localization import tr
 
-STATUS_TONES = {"running": "accent", "pending": "accent", "claim_only": "accent", "done_day": "success",
-                "done_week": "success", "done_month": "success", "unknown": "warning"}
+STATUS_TONES = {**PLAN_TONES, "unknown": "warning"}
 SECONDARY = (QColor(96, 96, 96), QColor(206, 206, 206))
-
-
-def is_evernight():
-    return qconfig.get(qconfig.themeColor).name() == tokens.EVERNIGHT_RED
 
 
 class LazyPageMap(Mapping):
@@ -207,17 +202,16 @@ class NoticeStrip(QWidget):
     ICONS = {"info": InfoBarIcon.INFORMATION, "warning": InfoBarIcon.WARNING, "error": InfoBarIcon.ERROR,
              "success": InfoBarIcon.SUCCESS}
 
-    def __init__(self, parent=None, *, kind="info", stacked=False):
+    def __init__(self, parent=None, *, kind="info", stacked=False, regular_link_color=None):
         super().__init__(parent)
         self._kind = kind
-        self._evernight = False
-        self.iconWidget = IconWidget(self)
-        self.iconWidget.setFixedSize(16, 16)
+        self._evernight = is_evernight()
+        self.iconWidget = NoticeIcon(InfoBarIcon.INFORMATION, self)
         self.textLabel = BodyLabel(self)
         self.textLabel.setWordWrap(True)
         self.meter = MeterBar(self, height=4)
         self.meter.hide()
-        self.actionButton = LinkButton("", self, size=13)
+        self.actionButton = LinkButton("", self, size=13, regular_color=regular_link_color)
         self.actionButton.hide()
         self.actionButton.clicked.connect(self.actionClicked)
         layout = QHBoxLayout(self)
@@ -239,6 +233,7 @@ class NoticeStrip(QWidget):
         self._kind = kind
         if evernight is not None:
             self._evernight = evernight
+        self.iconWidget.evernight = self._evernight
         self.iconWidget.setIcon(self.ICONS.get(kind, InfoBarIcon.INFORMATION))
         self.actionButton.setEvernight(self._evernight)
         self.update()
@@ -256,12 +251,13 @@ class NoticeStrip(QWidget):
         self.actionButton.setVisible(bool(text))
 
     def paintEvent(self, event):
-        background, foreground = tone(self._kind, self._evernight)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        background, foreground = notice_colors(self._kind, self._evernight, rect)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(with_alpha(foreground, 0.22), 1))
         painter.setBrush(background)
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+        painter.drawRoundedRect(rect, 6, 6)
 
 
 class CollapseHeader(CardWidget):
@@ -362,12 +358,8 @@ class SectionView(QWidget):
             self.header.setSummary(text)
 
 
-class _ElideDescription(QObject):
-    """说明放不下时画成省略号，完整内容放进提示。
-
-    不改 QLabel 的文字，首选宽度仍按全文计算：窗口够宽时照常完整显示，
-    窄的时候只压缩说明，不会把右侧的按钮挤出窗口。
-    """
+class _ElideText(QObject):
+    """保留 QLabel 全文和首选宽度，空间不足时绘制省略号并提示全文。"""
 
     def __init__(self, label):
         super().__init__(label)
@@ -407,17 +399,25 @@ class _ElideDescription(QObject):
         return False
 
 
+def elide_label(label):
+    if not label.property("m7aElide"):
+        label.setProperty("m7aElide", True)
+        _ElideText(label)
+
+
 def elide_descriptions(card):
-    """卡片（含可展开卡片里的子卡）的说明文字放不下时省略，避免按钮溢出窗口。"""
+    """卡片（含可展开卡片里的子卡）的标题和说明放不下时省略，避免按钮溢出窗口。"""
     labels = card.findChildren(QLabel, "contentLabel")
     own = getattr(card, "contentLabel", None)
     if isinstance(own, QLabel) and own not in labels:
         labels.append(own)
+    # 标题也一样：英文的标题常比中文长一截，窄窗口下会把开关和按钮挤出视口。
+    for item in (card, *card.findChildren(SettingCard)):
+        title = getattr(item, "titleLabel", None)
+        if isinstance(title, QLabel) and not title.wordWrap() and title not in labels:
+            labels.append(title)
     for label in labels:
-        if label.property("m7aElide"):
-            continue
-        label.setProperty("m7aElide", True)
-        _ElideDescription(label)
+        elide_label(label)
 
 
 def card_title_safe(card):
@@ -425,3 +425,31 @@ def card_title_safe(card):
         return card_title(card)
     except RuntimeError:
         return ""
+
+
+def column_width(layout, skip=None):
+    """竖排布局里各项最小宽度的最大值；skip 是要跳过的控件。"""
+    items = (layout.itemAt(index) for index in range(layout.count()))
+    return max((item.minimumSize().width() for item in items if skip is None or item.widget() is not skip), default=0)
+
+
+class SideActions:
+    """页头的开关和按钮：放得下时排在右侧，放不下时挪到说明下面。
+
+    页面按视口宽度调用 fitWidth，页头刷新后沿用上次的宽度再判断一次。不能按页头自己的宽度判断：宽版的
+    最小宽度超过视口时，滚动区会把页面撑到这个宽度，页头就一直以为放得下，右边被裁掉；换页时还可能
+    来回切换直到栈溢出。子类提供 _wideWidth（按钮在右侧时页头至少要多宽）和 _placeActions（按宽窄摆放）。
+    """
+    WIDE_MARGIN = 24  # 从窄版变回宽版时多留的宽度，免得在界线附近来回换
+    _narrow = False
+    _room = None
+
+    def fitWidth(self, width=None):
+        width = self._room if width is None else width
+        if width is None:
+            return
+        self._room = width
+        narrow = width < self._wideWidth() + (self.WIDE_MARGIN if self._narrow else 0)
+        if narrow != self._narrow:
+            self._narrow = narrow
+            self._placeActions(narrow)

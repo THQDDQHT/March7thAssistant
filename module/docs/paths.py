@@ -20,7 +20,7 @@ _ROOTS = {"zh_CN": ("设置", "任务", "运行"), "zh_TW": ("設定", "任務",
 _END = re.compile(r"[`」』”，。；：）)|\]\n,;!?！？、\"'’]|[.](?=\s|$)")
 EXTERNAL = {
     "Android": {("关于手机",), ("我的设备", "全部参数与信息"), ("系统", "开发者选项"), ("更多设置", "开发者选项"),
-                ("后台运行与省电",), ("关于",)},
+                ("后台运行与省电",), ("关于",), ("游戏", "游戏客户端")},
     "DesktopTwin": {("账户", "登录选项")},
     "FAQ": {("战斗功能", "是否沿用自动战斗设置")},
     "Shizuku": {("关于手机",), ("关于手机 / 关于平板",), ("关于平板",), ("关于手机", "软件信息"), ("系统", "开发者选项"),
@@ -29,6 +29,8 @@ EXTERNAL = {
                 ("电池", "应用耗电管理"), ("安全和隐私",)},
 }
 HISTORICAL = {("设置", "按键"), ("设置", "宇宙"), ("设置", "程序")}
+# 页面种类在界面路径里的第一段。
+ROOTS = {"task": "任务", "special": "专项任务"}
 
 
 @lru_cache(maxsize=2048)
@@ -52,9 +54,9 @@ def _registry():
     for page in PAGES:
         if page.kind == "page":
             continue
-        root = "任务" if page.kind == "task" else "设置"
+        root = ROOTS.get(page.kind, "设置")
         page_path = (root, page.name)
-        link = ("task:" if page.kind == "task" else "category:") + page.id
+        link = {"task": "task:", "special": "special:"}.get(page.kind, "category:") + page.id
         paths[page_path] = Destination(page_path, link)
         for group in page.groups:
             parts = (*page_path, group.title)
@@ -64,7 +66,7 @@ def _registry():
         page = PAGE_BY_ID[item.page]
         if page.kind == "page":
             continue
-        root = "任务" if page.kind == "task" else "设置"
+        root = ROOTS.get(page.kind, "设置")
         group = GROUP_BY_ID[page.id, item.section].title
         full = (root, page.name, group, item.title)
         dest = Destination(tuple(dict.fromkeys(full)), item.link)

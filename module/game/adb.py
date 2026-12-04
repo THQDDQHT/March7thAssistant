@@ -10,16 +10,14 @@ from PIL import Image
 
 from module.config.platform import get_ui_profile
 from module.game.adb_transport import (
-    GAME_PACKAGE, RESOLUTION, Adb, AdbEnvironment, AdbError, AdbService,
-    _probe_environment, resolve_adb_path, resolve_adb_service_jar,
+    RESOLUTION, Adb, AdbEnvironment, AdbError, AdbService,
+    _probe_environment, get_adb_game_client, resolve_adb_path, resolve_adb_service_jar,
 )
 from module.game.base import FrameCapture, GameControllerBase
 from module.localization import tr
 from utils.pause import RunStopRequested, pause_ctl
 
 
-_GAME_ACTIVITY = "com.mihoyo.combosdk.ComboSDKActivity"
-_GAME_COMPONENT = f"{GAME_PACKAGE}/{_GAME_ACTIVITY}"
 _TEMPORARY_INPUT_ERRORS = {"game_not_on_display", "sdk_window_active"}
 _STARTUP_TASK_MISSING_MS = 1000
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -70,6 +68,7 @@ class AdbGameController(GameControllerBase):
         self._reset_display()
 
     def _reset_display(self):
+        self._game_client = None
         self._on_event = None
         self._startup = None
         self._frame_health = None
@@ -93,6 +92,10 @@ class AdbGameController(GameControllerBase):
         self._frame_times = deque(maxlen=20)
 
     @property
+    def game_client(self):
+        return self._game_client or get_adb_game_client(self.cfg)
+
+    @property
     def display_id(self):
         return self._display_id
 
@@ -114,6 +117,7 @@ class AdbGameController(GameControllerBase):
         return tap_ms
 
     def _attach(self, environment, service, tap_ms):
+        self._game_client = get_adb_game_client(self.cfg)
         self._service = service
         self._environment = environment
         self._tap_ms = tap_ms if tap_ms is not None else service.client.hello.get("default_tap_ms", 50)
@@ -388,8 +392,11 @@ class AdbGameController(GameControllerBase):
     def start_game_process(self, *, recover_startup=False) -> bool:
         with self._lock:
             display_id = self.prepare_display()
+            client = self.game_client
             if not self._environment.game_installed:
-                raise AdbError("game_not_installed", tr("Android 设备未安装国服《崩坏：星穹铁道》"))
+                raise AdbError("game_not_installed", tr("Android 设备未安装 {game}").format(game=tr(client.title)))
+            if client.cloud and "multiple_main_activities" not in self._service.client.hello.get("features", ()):
+                raise AdbError("service_version", tr("启动云·星穹铁道 App 需要新版设备端服务，请更新 adb_service_jar"))
             if self._watching:
                 self._poll_events(force=True)
                 return True
@@ -397,12 +404,13 @@ class AdbGameController(GameControllerBase):
                 self._startup = _GameStartup()
 
             # MuMu 的独立应用窗口可能把显式指定到 display 0 的启动重定向到外接屏。
-            self._call("watchdog", package=GAME_PACKAGE, main_activity=_GAME_ACTIVITY, display_id=display_id,
+            activities = {"main_activities": list(client.main_activities)} if client.cloud else {}
+            self._call("watchdog", package=client.package, main_activity=client.main_activities[0], display_id=display_id,
                        auto_focus=display_id != 0 and self._environment.virtual_auto_focus,
                        focus_recovery="display_focus_recovery" in self._service.client.hello.get("features", ()),
-                       subscribe=False)
+                       subscribe=False, **activities)
             self._call("launch", timeout=17, timeout_ms=15000, display_id=display_id,
-                       component=_GAME_COMPONENT)
+                       component=client.component)
             self._watching = True
             self._poll_events(force=True)
             return True
@@ -435,7 +443,7 @@ class AdbGameController(GameControllerBase):
                 return
             result, _ = self._call(
                 "launch_if_missing", timeout=min(4, remaining), timeout_ms=min(3000, int(remaining * 1000)),
-                display_id=self._display_id, component=_GAME_COMPONENT, wait=False,
+                display_id=self._display_id, component=self.game_client.component, wait=False,
             )
             startup.missing_since_ms = None
             if result["launched"]:
@@ -448,6 +456,26 @@ class AdbGameController(GameControllerBase):
         with self._lock:
             self._startup = None
 
+    def service_features(self):
+        """设备端服务 hello 里声明的功能。未连接时为空。"""
+        with self._lock:
+            return tuple(self._service.client.hello.get("features", ())) if self._service is not None else ()
+
+    def is_cloud_streaming(self, deadline):
+        """队列结束后按新任务状态确认串流页，加载游戏另用启动时间预算。"""
+        with self._lock:
+            if not self.game_client.cloud or self._service is None:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            response, _ = self._call("status", timeout=min(4, remaining))
+            pause_ctl.check_stop()
+            task = response["watchdog"].get("task") or {}
+            component = f"{self.game_client.package}/{self.game_client.main_activities[-1]}"
+            return (time.monotonic() < deadline and task.get("display_id") == self._display_id
+                    and task.get("visible") is True and task.get("top_activity") == component)
+
     def is_game_running(self) -> bool:
         with self._lock:
             if self._failure:
@@ -455,7 +483,7 @@ class AdbGameController(GameControllerBase):
             if self._service is None:
                 return False
             try:
-                return self._service.is_game_running()
+                return self._service.is_game_running(self.game_client.package)
             except AdbError as error:
                 self._failure = error
                 raise
@@ -464,14 +492,41 @@ class AdbGameController(GameControllerBase):
         # 实体机上切换桌面焦点会干扰用户。虚拟屏的任务归属由看门狗保证。
         return self.is_game_running()
 
-    def stop_game(self) -> bool:
+    def stop_game(self, *, graceful=True) -> bool:
+        """关闭游戏 App 并结束设备端会话。云·星穹铁道先在串流页正常退出，再强行停止兜底。"""
         with self._lock:
             try:
                 if self._service is not None:
-                    self._service.request("stop_app", package=GAME_PACKAGE, timeout=3)
+                    client = self.game_client
+                    if graceful and client.cloud:
+                        from module.game.adb_cloud import leave_cloud_game
+                        leave_cloud_game(self)
+                    self._service.request("stop_app", package=client.package, timeout=3)
                 return True
             finally:
                 self.close()
+
+    def cloud_session_active(self) -> bool:
+        """当前会话连着云·星穹铁道。"""
+        with self._lock:
+            return self._service is not None and self._game_client is not None and self._game_client.cloud
+
+    def finish_run(self, *, graceful=True) -> bool:
+        """一轮任务结束时调用。官服只结束设备端会话、保留游戏；云·星穹铁道一定关闭，避免继续占用云游戏。"""
+        with self._lock:
+            if not self.cloud_session_active():
+                self.close()
+                return True
+            try:
+                return self.stop_game(graceful=graceful)
+            except Exception as error:
+                self.log_warning(f"关闭云·星穹铁道 App 失败：{error}")
+                return False
+
+    def report_cloud_state(self, state, progress=None):
+        """云 App 进入大厅、排队或进入游戏时调用，安卓 App 首页据此显示排队进度。"""
+        if self._on_event is not None:
+            self._on_event({"event": "cloud_state", "state": state, "progress": progress})
 
     def run_script(self) -> bool:
         self.script_path = self.cfg.script_path
@@ -512,11 +567,11 @@ class AdbGameController(GameControllerBase):
         status, _ = self._call("status")
         task = status["watchdog"].get("task") or {}
         if (task.get("display_id") != 0 or task.get("visible") is not True
-                or task.get("top_activity") != _GAME_COMPONENT):
+                or not self.game_client.is_main_component(task.get("top_activity"))):
             return False
         # 可见的游戏任务仍可能被其他窗口抢走焦点，触摸前检查 display 0 的实际窗口。
         try:
-            return self._service.adb.focused_window(0) == _GAME_COMPONENT
+            return self.game_client.is_main_component(self._service.adb.focused_window(0))
         except AdbError as error:
             self._failure = error
             raise
